@@ -15,6 +15,7 @@ export interface PageSEOMetadata {
   description: string
   canonicalPath?: string
   noindex?: boolean
+  nofollow?: boolean
   ogType?: 'website' | 'article'
   schema?: Record<string, unknown> | Array<Record<string, unknown>>
   keywords?: string
@@ -97,8 +98,10 @@ export function setCanonicalUrl(url: string) {
   document.head.appendChild(link)
 }
 
-export function setRobots(noindex: boolean = false) {
-  const content = noindex ? 'noindex, nofollow' : 'index, follow, max-snippet:-1, max-image-preview:large'
+export function setRobots(noindex: boolean = false, nofollow: boolean = noindex) {
+  const content = noindex
+    ? `noindex, ${nofollow ? 'nofollow' : 'follow'}`
+    : 'index, follow, max-snippet:-1, max-image-preview:large'
   setMetaTag('meta[name="robots"]', 'content', content, { name: 'robots' })
 }
 
@@ -140,6 +143,7 @@ export function usePageSEO({
   description,
   canonicalPath = '/',
   noindex = false,
+  nofollow = noindex,
   ogType = 'website',
   schema,
   keywords,
@@ -152,6 +156,7 @@ export function usePageSEO({
       description,
       canonicalPath,
       noindex,
+      nofollow,
       ogType,
       schema,
       keywords,
@@ -172,7 +177,7 @@ export function usePageSEO({
     }
 
     // 4. Robots
-    setRobots(noindex)
+    setRobots(noindex, nofollow)
 
     // 5. Canonical URL
     const fullCanonicalUrl = getFullUrl(canonicalPath)
@@ -209,7 +214,7 @@ export function usePageSEO({
       const script = document.getElementById('structured-data')
       if (script) script.remove()
     }
-  }, [title, description, canonicalPath, noindex, ogType, schema, keywords, ogImage])
+  }, [title, description, canonicalPath, noindex, nofollow, ogType, schema, keywords, ogImage])
 }
 
 /**
@@ -231,11 +236,6 @@ export function createWebSiteSchema() {
         '@type': 'ImageObject',
         url: getFullUrl('/branding/qubnexa-logo.png'),
       },
-    },
-    potentialAction: {
-      '@type': 'SearchAction',
-      target: `${getFullUrl('/tools')}?q={search_term_string}`,
-      'query-input': 'required name=search_term_string',
     },
   }
 }

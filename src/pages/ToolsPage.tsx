@@ -126,11 +126,15 @@ export const ToolsPage: React.FC<ToolsPageProps> = ({
       ? `/categories/${activeCategory}`
       : '/tools'
 
+  const hasSearchQueryParam = searchParams.has('q')
+
   usePageSEO({
     title: dynamicTitle,
     description: dynamicDescription,
     keywords: dynamicKeywords,
     canonicalPath,
+    noindex: hasSearchQueryParam,
+    nofollow: false,
     schema: createBreadcrumbSchema(breadcrumbs),
   })
 
