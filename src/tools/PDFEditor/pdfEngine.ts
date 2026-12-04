@@ -3,7 +3,46 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { PDFDocument, degrees, StandardFonts, rgb, PDFFont } from 'pdf-lib'
 import { encryptPDF } from '@pdfsmaller/pdf-encrypt'
 import { decryptPDF } from '@pdfsmaller/pdf-decrypt'
-import type { PDFPageItem, Annotation, DetectedTextItem, SourcePdfDocument, PdfSecuritySettings } from './types'
+import type {
+  Annotation,
+  DetectedTextItem,
+  HeaderFooterSettings,
+  PDFPageItem,
+  PageCropMargins,
+  PageNumberSettings,
+  PdfDocumentInfo,
+  PdfFormField,
+  PdfFormValues,
+  PdfMetadata,
+  PdfSecuritySettings,
+  SourcePdfDocument,
+  WatermarkSettings,
+} from './types'
+import {
+  hexToRgb,
+  sanitizePdfFileName,
+  visualRectToPdfRect,
+  visualTextToPdfCoords,
+} from './pdfCoordinates'
+import { extractPdfFormFields, applyFormValuesToPdfLibDoc } from './pdfFormsEngine'
+import {
+  MAX_PDF_PAGE_COUNT,
+  inspectPdfEncryption,
+  validatePdfFile,
+} from './pdfSecurityAndValidation'
+import {
+  applyPageGeometryToPdfPage,
+  applyPdfMetadata,
+  drawDocumentOverlaysToCanvas,
+  drawDocumentOverlaysToPdfPage,
+  drawStampToCanvas,
+  drawStampToPdfPage,
+  extractPdfMetadata,
+  loadImageMapForAnnotations,
+  triggerBinaryDownload,
+} from './pdfUtilitiesEngine'
+
+export { hexToRgb, sanitizePdfFileName, visualRectToPdfRect, visualTextToPdfCoords }
 
 export class PasswordRequiredError extends Error {
   override name = 'PasswordRequiredError'
@@ -34,22 +73,34 @@ export interface LoadedPdfResult {
   fileName: string
   fileSize: number
   sourceDocs?: Record<string, SourcePdfDocument>
+  metadata?: PdfMetadata
+  documentInfo?: PdfDocumentInfo
+  formFields?: PdfFormField[]
+  initialFormValues?: PdfFormValues
 }
 
 /**
- * Loads a PDF file and extracts page dimensions and metadata.
+ * Loads a PDF file and extracts page dimensions, metadata, encryption status, and AcroForm fields.
  * Uses a cloned buffer for PDF.js so the original ArrayBuffer remains intact.
  */
 export async function loadPdfData(file: File, password?: string): Promise<LoadedPdfResult> {
-  let arrayBuffer = await file.arrayBuffer()
+  const validation = await validatePdfFile(file)
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Invalid PDF file.')
+  }
 
-  // If password was provided, try decrypting first so pdf-lib will be able to edit/save pages without encryption stream errors
+  let arrayBuffer = await file.arrayBuffer()
+  const encInfo = await inspectPdfEncryption(new Uint8Array(arrayBuffer))
+  let decryptedCleanly = !encInfo.encrypted
+
+  // If password was provided on an encrypted file, attempt client-side decryption
   if (password) {
     try {
       const decrypted = await decryptPDF(new Uint8Array(arrayBuffer), password)
       const copy = new Uint8Array(decrypted.byteLength)
       copy.set(decrypted)
       arrayBuffer = copy.buffer as ArrayBuffer
+      decryptedCleanly = true
     } catch (decryptErr) {
       console.warn('Direct PDF decryption attempt failed; falling back to PDF.js with password:', decryptErr)
     }
@@ -90,6 +141,14 @@ export async function loadPdfData(file: File, password?: string): Promise<Loaded
     throw err
   }
 
+  if (pdfDoc.numPages > MAX_PDF_PAGE_COUNT) {
+    const closable = pdfDoc as unknown as { destroy?: () => Promise<void>; cleanup?: () => Promise<void> }
+    await closable.destroy?.().catch(() => undefined)
+    throw new Error(
+      `Document has ${pdfDoc.numPages} pages, which exceeds the ${MAX_PDF_PAGE_COUNT}-page browser safety limit.`
+    )
+  }
+
   const pages: PDFPageItem[] = []
   for (let i = 1; i <= pdfDoc.numPages; i++) {
     const page = await pdfDoc.getPage(i)
@@ -104,6 +163,23 @@ export async function loadPdfData(file: File, password?: string): Promise<Loaded
       sourceDocId: 'primary',
     })
   }
+
+  let metadata: PdfMetadata = {
+    title: '',
+    author: '',
+    subject: '',
+    keywords: '',
+    creator: '',
+    producer: '',
+  }
+  try {
+    const libDoc = await PDFDocument.load(arrayBuffer, { ignoreEncryption: true })
+    metadata = extractPdfMetadata(libDoc)
+  } catch {
+    // Metadata inspection is non-blocking
+  }
+
+  const formsResult = await extractPdfFormFields(arrayBuffer, pdfDoc)
 
   const sourceDocs: Record<string, SourcePdfDocument> = {
     primary: {
@@ -121,11 +197,29 @@ export async function loadPdfData(file: File, password?: string): Promise<Loaded
     fileName: file.name,
     fileSize: file.size,
     sourceDocs,
+    metadata,
+    formFields: formsResult.fields,
+    initialFormValues: formsResult.initialValues,
+    documentInfo: {
+      pageCount: pdfDoc.numPages,
+      fileSize: file.size,
+      isEncryptedSource: encInfo.encrypted && !decryptedCleanly ? true : encInfo.encrypted,
+      encryptionAlgorithm: encInfo.algorithm,
+      hasAcroForm: formsResult.hasAcroForm,
+      hasXfaForm: formsResult.hasXfaForm,
+      formFieldCount: formsResult.fields.length,
+    },
   }
 }
 
+export interface PageGeometryOptions {
+  crop?: PageCropMargins
+  marginPt?: number
+  targetPageSize?: { width: number; height: number }
+}
+
 /**
- * Renders a specific page of a PDF document onto an HTML5 Canvas
+ * Renders a specific page of a PDF document onto an HTML5 Canvas, applying optional crop/margin/size geometry.
  */
 export async function renderPdfPageToCanvas(
   pdfDoc: pdfjsLib.PDFDocumentProxy,
@@ -135,13 +229,18 @@ export async function renderPdfPageToCanvas(
   canvas: HTMLCanvasElement,
   isBlank?: boolean,
   pageWidth?: number,
-  pageHeight?: number
+  pageHeight?: number,
+  geometry?: PageGeometryOptions
 ): Promise<{ width: number; height: number }> {
-  if (isBlank) {
-    const effectiveRotation = ((rotation % 360) + 360) % 360
-    const isSideways = effectiveRotation % 180 !== 0
-    const baseW = pageWidth || 595.28
-    const baseH = pageHeight || 841.89
+  const effectiveRotation = ((rotation % 360) + 360) % 360
+  const isSideways = effectiveRotation % 180 !== 0
+  const hasGeometryOverride = Boolean(
+    geometry?.crop || (geometry?.marginPt && geometry.marginPt > 0) || geometry?.targetPageSize
+  )
+
+  if (isBlank || originalPageIndex < 0) {
+    const baseW = geometry?.targetPageSize?.width || pageWidth || 595.28
+    const baseH = geometry?.targetPageSize?.height || pageHeight || 841.89
     const visibleWidth = (isSideways ? baseH : baseW) * scale
     const visibleHeight = (isSideways ? baseW : baseH) * scale
 
@@ -166,55 +265,90 @@ export async function renderPdfPageToCanvas(
   }
 
   const page = await pdfDoc.getPage(originalPageIndex + 1)
-  const effectiveRotation = ((rotation % 360) + 360) % 360
   const viewport = page.getViewport({ scale, rotation: effectiveRotation })
-
   const dpr = window.devicePixelRatio || 1
-  canvas.width = Math.floor(viewport.width * dpr)
-  canvas.height = Math.floor(viewport.height * dpr)
-  canvas.style.width = `${Math.floor(viewport.width)}px`
-  canvas.style.height = `${Math.floor(viewport.height)}px`
+
+  if (!hasGeometryOverride) {
+    canvas.width = Math.floor(viewport.width * dpr)
+    canvas.height = Math.floor(viewport.height * dpr)
+    canvas.style.width = `${Math.floor(viewport.width)}px`
+    canvas.style.height = `${Math.floor(viewport.height)}px`
+
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('Could not get 2D canvas context')
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, viewport.width, viewport.height)
+
+    const renderContext = {
+      canvasContext: ctx,
+      viewport,
+    }
+
+    // @ts-expect-error - PDF.js v6 types support
+    await page.render(renderContext).promise
+
+    return {
+      width: viewport.width,
+      height: viewport.height,
+    }
+  }
+
+  // Render full page to temp canvas, then compose cropped/margined/resized view onto target canvas
+  const tempCanvas = document.createElement('canvas')
+  tempCanvas.width = Math.max(1, Math.floor(viewport.width * dpr))
+  tempCanvas.height = Math.max(1, Math.floor(viewport.height * dpr))
+  const tempCtx = tempCanvas.getContext('2d')
+  if (!tempCtx) throw new Error('Could not get 2D canvas context')
+  tempCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
+
+  // @ts-expect-error - PDF.js v6 types support
+  await page.render({ canvasContext: tempCtx, viewport }).promise
+
+  const crop = geometry?.crop
+  const cropLeft = crop ? Math.max(0, Math.min(0.45, crop.left)) : 0
+  const cropRight = crop ? Math.max(0, Math.min(0.45, crop.right)) : 0
+  const cropTop = crop ? Math.max(0, Math.min(0.45, crop.top)) : 0
+  const cropBottom = crop ? Math.max(0, Math.min(0.45, crop.bottom)) : 0
+
+  const srcX = tempCanvas.width * cropLeft
+  const srcY = tempCanvas.height * cropTop
+  const srcW = Math.max(10, tempCanvas.width * (1 - cropLeft - cropRight))
+  const srcH = Math.max(10, tempCanvas.height * (1 - cropTop - cropBottom))
+
+  const marginPx = (geometry?.marginPt || 0) * scale
+  const unscaledVisibleW = viewport.width * (1 - cropLeft - cropRight) + (geometry?.marginPt || 0) * 2
+  const unscaledVisibleH = viewport.height * (1 - cropTop - cropBottom) + (geometry?.marginPt || 0) * 2
+  const outW = geometry?.targetPageSize ? geometry.targetPageSize.width * scale : unscaledVisibleW
+  const outH = geometry?.targetPageSize ? geometry.targetPageSize.height * scale : unscaledVisibleH
+
+  canvas.width = Math.max(1, Math.floor(outW * dpr))
+  canvas.height = Math.max(1, Math.floor(outH * dpr))
+  canvas.style.width = `${Math.floor(outW)}px`
+  canvas.style.height = `${Math.floor(outH)}px`
 
   const ctx = canvas.getContext('2d')
   if (!ctx) throw new Error('Could not get 2D canvas context')
-
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-  ctx.clearRect(0, 0, viewport.width, viewport.height)
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, outW, outH)
 
-  const renderContext = {
-    canvasContext: ctx,
-    viewport,
-  }
+  const innerW = Math.max(10, outW - marginPx * 2)
+  const innerH = Math.max(10, outH - marginPx * 2)
+  const fitScale = Math.min(innerW / (srcW / dpr), innerH / (srcH / dpr))
+  const drawW = (srcW / dpr) * fitScale
+  const drawH = (srcH / dpr) * fitScale
+  const drawX = (outW - drawW) / 2
+  const drawY = (outH - drawH) / 2
 
-  // @ts-expect-error - PDF.js v6 types support
-  await page.render(renderContext).promise
+  ctx.drawImage(tempCanvas, srcX, srcY, srcW, srcH, drawX, drawY, drawW, drawH)
+  tempCanvas.width = 0
+  tempCanvas.height = 0
 
   return {
-    width: viewport.width,
-    height: viewport.height,
+    width: outW,
+    height: outH,
   }
-}
-
-/**
- * Converts a hex color string to normalized RGB components (0 - 1)
- */
-export function hexToRgb(hex: string): { r: number; g: number; b: number } {
-  const cleaned = hex.replace('#', '').trim()
-  if (cleaned.length === 3) {
-    return {
-      r: parseInt(cleaned[0] + cleaned[0], 16) / 255,
-      g: parseInt(cleaned[1] + cleaned[1], 16) / 255,
-      b: parseInt(cleaned[2] + cleaned[2], 16) / 255,
-    }
-  }
-  if (cleaned.length === 6) {
-    return {
-      r: parseInt(cleaned.slice(0, 2), 16) / 255,
-      g: parseInt(cleaned.slice(2, 4), 16) / 255,
-      b: parseInt(cleaned.slice(4, 6), 16) / 255,
-    }
-  }
-  return { r: 0, g: 0, b: 0 }
 }
 
 /**
@@ -635,16 +769,16 @@ export async function createSamplePdf(): Promise<{ file: File }> {
     size: 10,
   })
 
-  // Page 2: A4
+  // Page 2: A4 with fillable interactive form block
   const page2 = doc.addPage([595.28, 841.89])
-  page2.drawText('Page 2 — Additional Workspace', {
+  page2.drawText('Page 2 — Workspace & Fillable Sign-Off', {
     x: 50,
     y: height - 80,
     size: 20,
   })
 
   page2.drawText(
-    'You can test page management on this second page: rotate it 90 degrees, duplicate it, reorder it before page 1, or delete it using the sidebar controls.',
+    'You can test page management on this second page: rotate it 90 degrees, duplicate it, reorder it before page 1, or fill the interactive PDF form fields below.',
     {
       x: 50,
       y: height - 120,
@@ -654,7 +788,17 @@ export async function createSamplePdf(): Promise<{ file: File }> {
     }
   )
 
-  const pdfBytes = await doc.save()
+  const sampleForm = doc.getForm()
+  page2.drawText('Reviewer Name:', { x: 50, y: height - 205, size: 11 })
+  const reviewerField = sampleForm.createTextField('ReviewerName')
+  reviewerField.setText('')
+  reviewerField.addToPage(page2, { x: 150, y: height - 215, width: 220, height: 22 })
+
+  page2.drawText('Approved for Release:', { x: 50, y: height - 255, size: 11 })
+  const approvedBox = sampleForm.createCheckBox('ApprovedCheck')
+  approvedBox.addToPage(page2, { x: 190, y: height - 260, width: 16, height: 16 })
+
+  const pdfBytes = await doc.save({ useObjectStreams: true })
   const blob = new Blob([pdfBytes as unknown as BlobPart], { type: 'application/pdf' })
   const file = new File([blob], 'sample_document.pdf', { type: 'application/pdf' })
 
@@ -779,13 +923,36 @@ export function drawAnnotationsToCanvas(
             currentY += lineHeight
           }
         } else {
-          // Standard multiline user textbox
+          // Standard multiline user textbox (respects opacity, textAlign, and underline)
+          ctx.globalAlpha = ann.opacity !== undefined ? ann.opacity : 1.0
           ctx.textBaseline = 'top'
           const paragraphs = text.split('\n')
           let currentY = y + 4
           const padding = 6
           const maxWidth = Math.max(20, w - padding * 2)
-          const lineHeight = fontSize * 1.25
+          const lineSpacing = ann.lineSpacing || 1.25
+          const lineHeight = fontSize * lineSpacing
+          const align = ann.textAlign || 'left'
+
+          const drawUserLine = (line: string, lineY: number) => {
+            const metrics = ctx.measureText(line)
+            let lineX = x + padding
+            if (align === 'center') {
+              lineX = x + padding + Math.max(0, (maxWidth - metrics.width) / 2)
+            } else if (align === 'right') {
+              lineX = x + padding + Math.max(0, maxWidth - metrics.width)
+            }
+            ctx.fillText(line, lineX, lineY)
+            if (ann.isUnderline && line.trim()) {
+              ctx.beginPath()
+              ctx.strokeStyle = ann.color || '#0f172a'
+              ctx.lineWidth = Math.max(1, fontSize * 0.07)
+              const uy = lineY + fontSize * 0.95
+              ctx.moveTo(lineX, uy)
+              ctx.lineTo(lineX + metrics.width, uy)
+              ctx.stroke()
+            }
+          }
 
           for (const para of paragraphs) {
             if (!para) {
@@ -799,7 +966,7 @@ export function drawAnnotationsToCanvas(
               const testLine = currentLine ? `${currentLine} ${words[n]}` : words[n]
               const metrics = ctx.measureText(testLine)
               if (metrics.width > maxWidth && n > 0) {
-                ctx.fillText(currentLine, x + padding, currentY)
+                drawUserLine(currentLine, currentY)
                 currentLine = words[n]
                 currentY += lineHeight
               } else {
@@ -807,13 +974,16 @@ export function drawAnnotationsToCanvas(
               }
             }
             if (currentLine) {
-              ctx.fillText(currentLine, x + padding, currentY)
+              drawUserLine(currentLine, currentY)
               currentY += lineHeight
             }
           }
         }
       }
+    } else if (ann.type === 'stamp') {
+      drawStampToCanvas(ctx, ann, pageWidth, pageHeight)
     } else if (ann.type === 'rectangle') {
+      ctx.globalAlpha = ann.opacity !== undefined ? ann.opacity : 1.0
       const x = ann.x * pageWidth
       const y = ann.y * pageHeight
       const w = ann.width * pageWidth
@@ -828,6 +998,7 @@ export function drawAnnotationsToCanvas(
       ctx.lineWidth = ann.strokeWidth || 3
       ctx.strokeRect(x, y, w, h)
     } else if (ann.type === 'circle') {
+      ctx.globalAlpha = ann.opacity !== undefined ? ann.opacity : 1.0
       const x = ann.x * pageWidth
       const y = ann.y * pageHeight
       const w = ann.width * pageWidth
@@ -845,6 +1016,7 @@ export function drawAnnotationsToCanvas(
       ctx.lineWidth = ann.strokeWidth || 3
       ctx.stroke()
     } else if (ann.type === 'line' || ann.type === 'arrow') {
+      ctx.globalAlpha = ann.opacity !== undefined ? ann.opacity : 1.0
       const x1 = ann.x * pageWidth
       const y1 = ann.y * pageHeight
       const x2 = (ann.x + ann.width) * pageWidth
@@ -982,82 +1154,6 @@ export function drawAnnotationsToCanvas(
 }
 
 /**
- * Sanitizes and normalizes an exported PDF filename, ensuring safe cross-platform
- * filesystem characters and a guaranteed .pdf extension.
- */
-export function sanitizePdfFileName(fileName: string, defaultName: string = 'document_edited.pdf'): string {
-  if (!fileName || typeof fileName !== 'string' || !fileName.trim()) {
-    return defaultName
-  }
-  let clean = fileName.split(/[/\\]/).pop() || defaultName
-  clean = clean
-    .split('')
-    .filter((ch) => {
-      const code = ch.charCodeAt(0)
-      return code >= 32 && code !== 127
-    })
-    .join('')
-    .replace(/[/\\:*?"<>|]/g, '_')
-    .trim()
-  clean = clean.replace(/^[.\s]+|[.\s]+$/g, '')
-  if (!clean) return defaultName
-  if (!clean.toLowerCase().endsWith('.pdf')) {
-    clean = `${clean}.pdf`
-  }
-  return clean
-}
-
-/**
- * Maps a visual rectangle (top-left origin, screen coordinates) to native PDF page coordinates,
- * taking page rotation into account.
- */
-export function visualRectToPdfRect(
-  sx: number,
-  sy: number,
-  sw: number,
-  sh: number,
-  pageW: number,
-  pageH: number,
-  pageRotation: number
-): { x: number; y: number; width: number; height: number } {
-  const rot = ((pageRotation % 360) + 360) % 360
-  if (rot === 0) {
-    return { x: sx, y: pageH - sy - sh, width: sw, height: sh }
-  } else if (rot === 90) {
-    return { x: sy, y: sx, width: sh, height: sw }
-  } else if (rot === 180) {
-    return { x: pageW - sx - sw, y: sy, width: sw, height: sh }
-  } else {
-    // 270 degrees
-    return { x: pageW - sy - sh, y: pageH - sx - sw, width: sh, height: sw }
-  }
-}
-
-/**
- * Maps a visual text line baseline coordinate to native PDF page coordinates and rotation angle,
- * ensuring text remains visually horizontal and upright on rotated pages.
- */
-export function visualTextToPdfCoords(
-  sx: number,
-  syBaseline: number,
-  pageW: number,
-  pageH: number,
-  pageRotation: number
-): { x: number; y: number; rotate: number } {
-  const rot = ((pageRotation % 360) + 360) % 360
-  if (rot === 0) {
-    return { x: sx, y: pageH - syBaseline, rotate: 0 }
-  } else if (rot === 90) {
-    return { x: syBaseline, y: sx, rotate: -90 }
-  } else if (rot === 180) {
-    return { x: pageW - sx, y: syBaseline, rotate: -180 }
-  } else {
-    // 270 degrees
-    return { x: pageW - syBaseline, y: pageH - sx, rotate: -270 }
-  }
-}
-
-/**
  * Wraps text into lines based on font character widths and a maximum box width.
  */
 export function wrapTextForPdf(
@@ -1132,11 +1228,21 @@ async function ensurePngOrJpgDataUrl(url: string): Promise<string> {
   })
 }
 
+export interface ExportPdfOptions {
+  formValues?: PdfFormValues
+  flattenForms?: boolean
+  metadata?: PdfMetadata | null
+  stripMetadata?: boolean
+  watermark?: WatermarkSettings | null
+  pageNumbers?: PageNumberSettings | null
+  headerFooter?: HeaderFooterSettings | null
+  onProgress?: (percent: number, message: string) => void
+  onFormWarnings?: (warnings: string[]) => void
+}
+
 /**
- * Exports the modified PDF with pages rearranged, rotated, and annotations embedded.
- * Ensures high-quality vector text preservation, searchable text, direct high-resolution
- * image embedding, and accurate rotation handling with zero unwanted watermarks.
- * Returns the output bytes as a Uint8Array and triggers browser download when applicable.
+ * Exports the modified PDF with pages rearranged, rotated, cropped, watermarked,
+ * annotated, form-filled, and optionally encrypted — cleanly in browser memory.
  */
 export async function exportEditedPdf(
   originalBytes: ArrayBuffer,
@@ -1145,8 +1251,10 @@ export async function exportEditedPdf(
   originalFileName: string,
   sourceDocs?: Record<string, { arrayBuffer: ArrayBuffer }>,
   triggerDownload: boolean = true,
-  securitySettings?: PdfSecuritySettings | null
+  securitySettings?: PdfSecuritySettings | null,
+  options?: ExportPdfOptions
 ): Promise<Uint8Array> {
+  options?.onProgress?.(5, 'Loading source PDF structures...')
   const loadedPdfLibDocs = new Map<string, PDFDocument>()
   const primaryDoc = await PDFDocument.load(originalBytes, { ignoreEncryption: true })
   loadedPdfLibDocs.set('primary', primaryDoc)
@@ -1164,36 +1272,71 @@ export async function exportEditedPdf(
     }
   }
 
-  const newDoc = await PDFDocument.create()
+  // Determine whether primaryDoc can be saved directly to preserve live editable AcroForms
+  const isOriginalOrder =
+    pages.length === primaryDoc.getPageCount() &&
+    pages.every((p, idx) => !p.isBlank && (p.sourceDocId || 'primary') === 'primary' && p.originalIndex === idx)
+
+  const preserveInteractiveForms = isOriginalOrder && !options?.flattenForms
+
+  if (options?.formValues || options?.flattenForms || options?.onFormWarnings) {
+    const formWarnings: string[] = []
+    await applyFormValuesToPdfLibDoc(
+      primaryDoc,
+      options?.formValues || {},
+      !preserveInteractiveForms,
+      formWarnings
+    )
+    if (formWarnings.length > 0) {
+      options?.onFormWarnings?.([...new Set(formWarnings)])
+    }
+  }
+
+  const targetDoc = preserveInteractiveForms ? primaryDoc : await PDFDocument.create()
   const embeddedFontsMap = new Map<StandardFonts, PDFFont>()
   const getOrEmbedFont = async (stdFont: StandardFonts): Promise<PDFFont> => {
     let font = embeddedFontsMap.get(stdFont)
     if (!font) {
-      font = await newDoc.embedFont(stdFont)
+      font = await targetDoc.embedFont(stdFont)
       embeddedFontsMap.set(stdFont, font)
     }
     return font
   }
 
+  const stampFontBold = await getOrEmbedFont(StandardFonts.HelveticaBold)
+  const stampFontRegular = await getOrEmbedFont(StandardFonts.Helvetica)
+
   for (let i = 0; i < pages.length; i++) {
+    const pct = 15 + Math.round(((i + 1) / Math.max(1, pages.length)) * 65)
+    options?.onProgress?.(pct, `Processing page ${i + 1} of ${pages.length}...`)
+
     const pageItem = pages[i]
     const pageRotation = ((pageItem.rotation % 360) + 360) % 360
 
     let copiedPage: import('pdf-lib').PDFPage
-    if (pageItem.isBlank) {
-      copiedPage = newDoc.addPage([pageItem.width || 595.28, pageItem.height || 841.89])
+    if (preserveInteractiveForms) {
+      copiedPage = targetDoc.getPage(i)
+      copiedPage.setRotation(degrees(pageRotation))
+    } else if (pageItem.isBlank || pageItem.originalIndex < 0) {
+      copiedPage = targetDoc.addPage([pageItem.width || 595.28, pageItem.height || 841.89])
       copiedPage.setRotation(degrees(pageRotation))
     } else {
       const srcDocId = pageItem.sourceDocId || 'primary'
       const srcDoc = loadedPdfLibDocs.get(srcDocId) || primaryDoc
-      const [copied] = await newDoc.copyPages(srcDoc, [pageItem.originalIndex])
+      const [copied] = await targetDoc.copyPages(srcDoc, [pageItem.originalIndex])
       copied.setRotation(degrees(pageRotation))
-      newDoc.addPage(copied)
+      targetDoc.addPage(copied)
       copiedPage = copied
     }
 
-    const pageW = copiedPage.getWidth()
-    const pageH = copiedPage.getHeight()
+    // Apply per-page geometry overrides (CropBox, Extra Margins, Target Size)
+    applyPageGeometryToPdfPage(copiedPage, pageItem)
+
+    const cropBox = copiedPage.getCropBox()
+    const originX = cropBox.x || 0
+    const originY = cropBox.y || 0
+    const pageW = cropBox.width || copiedPage.getWidth()
+    const pageH = cropBox.height || copiedPage.getHeight()
     const isRotatedSideways = pageRotation % 180 !== 0
     const visibleWidth = isRotatedSideways ? pageH : pageW
     const visibleHeight = isRotatedSideways ? pageW : pageH
@@ -1232,8 +1375,8 @@ export async function exportEditedPdf(
           const sw = Math.max(10, ann.width * visibleWidth)
           const sh = Math.max(8, ann.height * visibleHeight)
           const r = visualRectToPdfRect(sx, sy, sw, sh, pageW, pageH, pageRotation)
-          concealX = r.x
-          concealY = r.y
+          concealX = originX + r.x
+          concealY = originY + r.y
           concealW = r.width
           concealH = r.height
         }
@@ -1265,8 +1408,7 @@ export async function exportEditedPdf(
           const lines = ann.text.split('\n')
           const lineSpacing = ann.lineSpacing || 1.2
 
-          // Auto-fit to original width if autoFit is enabled
-          const targetW = ann.pdfWidth || (ann.width * visibleWidth)
+          const targetW = ann.pdfWidth || ann.width * visibleWidth
           if (ann.autoFit !== false && targetW > 0) {
             let maxLineWidth = 0
             for (const line of lines) {
@@ -1274,7 +1416,7 @@ export async function exportEditedPdf(
                 const w = embeddedFont.widthOfTextAtSize(line, origSize)
                 if (w > maxLineWidth) maxLineWidth = w
               } catch {
-                // Ignore font measurement errors
+                // Ignore measurement failures
               }
             }
             if (maxLineWidth > targetW) {
@@ -1289,7 +1431,6 @@ export async function exportEditedPdf(
           const textColor = hexToRgb(ann.color || '#000000')
           const align = ann.textAlign || 'left'
 
-          // Expand concealment downwards if multiple lines
           if (lines.length > 1) {
             const extraHeight = (lines.length - 1) * lineHeight
             copiedPage.drawRectangle({
@@ -1318,7 +1459,9 @@ export async function exportEditedPdf(
             } else if (align === 'right') {
               lineX += Math.max(0, targetW - lineWidth)
             }
-            const lineY = (ann.pdfY !== undefined ? ann.pdfY : (concealY + concealH - finalFontSize)) - lineIdx * lineHeight
+            const lineY =
+              (ann.pdfY !== undefined ? ann.pdfY : concealY + concealH - finalFontSize) -
+              lineIdx * lineHeight
 
             try {
               copiedPage.drawText(line, {
@@ -1328,7 +1471,7 @@ export async function exportEditedPdf(
                 font: embeddedFont,
                 color: rgb(textColor.r, textColor.g, textColor.b),
                 rotate: rot,
-                lineHeight: lineHeight,
+                lineHeight,
               })
 
               if (ann.isUnderline && line.trim()) {
@@ -1345,16 +1488,28 @@ export async function exportEditedPdf(
                 })
               }
             } catch (err) {
-              console.warn('Vector replacement text draw failed, falling back to canvas:', err)
+              console.warn('Vector replacement text draw failed:', err)
             }
           }
         }
         handledAnnIds.add(ann.id)
       }
 
-      // 2. User-added vector text and textboxes (preserve sharp vector text & searchability)
+      // 2. Vector stamps
+      const stampAnns = pageAnns.filter((a) => !handledAnnIds.has(a.id) && a.type === 'stamp')
+      for (const ann of stampAnns) {
+        drawStampToPdfPage(copiedPage, stampFontBold, stampFontRegular, ann, pageW, pageH, pageRotation)
+        handledAnnIds.add(ann.id)
+      }
+
+      // 3. User-added vector text and textboxes
       const userTextAnns = pageAnns.filter(
-        (a) => !handledAnnIds.has(a.id) && !a.isPdfTextReplacement && (a.type === 'text' || a.type === 'textbox') && a.text && a.text.trim()
+        (a) =>
+          !handledAnnIds.has(a.id) &&
+          !a.isPdfTextReplacement &&
+          (a.type === 'text' || a.type === 'textbox') &&
+          a.text &&
+          a.text.trim()
       )
 
       for (const ann of userTextAnns) {
@@ -1372,20 +1527,19 @@ export async function exportEditedPdf(
         const sy = ann.y * visibleHeight
         const sw = Math.max(20, ann.width * visibleWidth)
         const sh = Math.max(16, ann.height * visibleHeight)
-        const fontSize = ann.fontSize || 16
+        const fSize = ann.fontSize || 16
         const lineSpacing = ann.lineSpacing || 1.25
-        const lineHeight = fontSize * lineSpacing
+        const lineHeight = fSize * lineSpacing
         const padding = ann.type === 'textbox' ? 6 : 0
         const align = ann.textAlign || 'left'
         const textColor = hexToRgb(ann.color || '#0f172a')
+        const opacity = ann.opacity !== undefined ? ann.opacity : 1.0
 
-        // Wrap lines if textbox, or split lines if free text
         const lines =
           ann.type === 'textbox'
-            ? wrapTextForPdf(ann.text!, embeddedFont, fontSize, Math.max(20, sw - padding * 2))
+            ? wrapTextForPdf(ann.text!, embeddedFont, fSize, Math.max(20, sw - padding * 2))
             : ann.text!.split('\n')
 
-        // Check if font can encode all characters line-by-line
         let canEncodeAll = true
         for (const line of lines) {
           try {
@@ -1396,23 +1550,21 @@ export async function exportEditedPdf(
           }
         }
 
-        // If characters can be encoded by standard font, render directly as vector text
         if (canEncodeAll) {
-          // Draw Textbox background
           if (ann.type === 'textbox' && ann.backgroundColor && ann.backgroundColor !== 'transparent') {
             const bg = hexToRgb(ann.backgroundColor)
             const bgRect = visualRectToPdfRect(sx, sy, sw, sh, pageW, pageH, pageRotation)
             copiedPage.drawRectangle({
-              x: bgRect.x,
-              y: bgRect.y,
+              x: originX + bgRect.x,
+              y: originY + bgRect.y,
               width: bgRect.width,
               height: bgRect.height,
               color: rgb(bg.r, bg.g, bg.b),
+              opacity,
               borderWidth: 0,
             })
           }
 
-          // Draw Textbox border
           if (
             ann.type === 'textbox' &&
             ann.strokeWidth &&
@@ -1423,11 +1575,12 @@ export async function exportEditedPdf(
             const st = hexToRgb(ann.strokeColor || '#94a3b8')
             const borderRect = visualRectToPdfRect(sx, sy, sw, sh, pageW, pageH, pageRotation)
             copiedPage.drawRectangle({
-              x: borderRect.x,
-              y: borderRect.y,
+              x: originX + borderRect.x,
+              y: originY + borderRect.y,
               width: borderRect.width,
               height: borderRect.height,
               borderColor: rgb(st.r, st.g, st.b),
+              borderOpacity: opacity,
               borderWidth: ann.strokeWidth,
             })
           }
@@ -1436,9 +1589,9 @@ export async function exportEditedPdf(
             const line = lines[lineIdx]
             let lineWidth = 0
             try {
-              lineWidth = embeddedFont.widthOfTextAtSize(line, fontSize)
+              lineWidth = embeddedFont.widthOfTextAtSize(line, fSize)
             } catch {
-              lineWidth = line.length * (fontSize * 0.6)
+              lineWidth = line.length * (fSize * 0.6)
             }
 
             let lineVisualX = sx + padding
@@ -1447,35 +1600,36 @@ export async function exportEditedPdf(
             } else if (align === 'right') {
               lineVisualX = sx + padding + Math.max(0, sw - padding * 2 - lineWidth)
             }
-            const lineVisualY_baseline = sy + padding + lineIdx * lineHeight + fontSize * 0.8
+            const lineVisualY_baseline = sy + padding + lineIdx * lineHeight + fSize * 0.8
 
             const tCoords = visualTextToPdfCoords(lineVisualX, lineVisualY_baseline, pageW, pageH, pageRotation)
             copiedPage.drawText(line, {
-              x: tCoords.x,
-              y: tCoords.y,
-              size: fontSize,
+              x: originX + tCoords.x,
+              y: originY + tCoords.y,
+              size: fSize,
               font: embeddedFont,
               color: rgb(textColor.r, textColor.g, textColor.b),
+              opacity,
               rotate: degrees(tCoords.rotate),
             })
 
-            // Draw Underline if enabled
             if (ann.isUnderline && line.trim()) {
               const uRect = visualRectToPdfRect(
                 lineVisualX,
                 lineVisualY_baseline + 1,
                 lineWidth,
-                Math.max(0.75, fontSize * 0.07),
+                Math.max(0.75, fSize * 0.07),
                 pageW,
                 pageH,
                 pageRotation
               )
               copiedPage.drawRectangle({
-                x: uRect.x,
-                y: uRect.y,
+                x: originX + uRect.x,
+                y: originY + uRect.y,
                 width: uRect.width,
                 height: uRect.height,
                 color: rgb(textColor.r, textColor.g, textColor.b),
+                opacity,
                 borderWidth: 0,
               })
             }
@@ -1485,7 +1639,7 @@ export async function exportEditedPdf(
         }
       }
 
-      // 3. Direct Image & Signature embedding (preserving 100% original image quality & crispness)
+      // 4. Direct Image & Signature embedding
       const directImageAnns = pageAnns.filter(
         (a) => !handledAnnIds.has(a.id) && (a.type === 'image' || a.type === 'signature') && a.imageUrl
       )
@@ -1502,7 +1656,7 @@ export async function exportEditedPdf(
           }
 
           const isJpg = dataUrl.startsWith('data:image/jpeg') || dataUrl.startsWith('data:image/jpg')
-          const embeddedImg = isJpg ? await newDoc.embedJpg(dataUrl) : await newDoc.embedPng(dataUrl)
+          const embeddedImg = isJpg ? await targetDoc.embedJpg(dataUrl) : await targetDoc.embedPng(dataUrl)
 
           const imgW = ann.width * visibleWidth
           const imgH = ann.height * visibleHeight
@@ -1512,17 +1666,17 @@ export async function exportEditedPdf(
           let pdfCx = 0
           let pdfCy = 0
           if (pageRotation === 0) {
-            pdfCx = vsx
-            pdfCy = pageH - vsy
+            pdfCx = originX + vsx
+            pdfCy = originY + pageH - vsy
           } else if (pageRotation === 90) {
-            pdfCx = vsy
-            pdfCy = vsx
+            pdfCx = originX + vsy
+            pdfCy = originY + vsx
           } else if (pageRotation === 180) {
-            pdfCx = pageW - vsx
-            pdfCy = vsy
+            pdfCx = originX + pageW - vsx
+            pdfCy = originY + vsy
           } else {
-            pdfCx = pageW - vsy
-            pdfCy = pageH - vsx
+            pdfCx = originX + pageW - vsy
+            pdfCy = originY + pageH - vsx
           }
 
           const userRot = ann.rotation || 0
@@ -1536,6 +1690,7 @@ export async function exportEditedPdf(
             y: pdfCy + dy,
             width: imgW,
             height: imgH,
+            opacity: ann.opacity !== undefined ? ann.opacity : 1.0,
             rotate: degrees(effectiveRot),
           })
 
@@ -1545,35 +1700,14 @@ export async function exportEditedPdf(
         }
       }
 
-      // 4. Render remaining annotations (freehand pen, highlight, shapes, sticky notes, non-Latin text) via high-res canvas
+      // 5. Render remaining annotations (freehand pen, highlight, shapes, sticky notes, non-Latin text)
       const markupAnns = pageAnns.filter((a) => !handledAnnIds.has(a.id))
       if (markupAnns.length > 0 && typeof window !== 'undefined' && typeof document !== 'undefined') {
-        const remImageAnns = markupAnns.filter((a) => (a.type === 'image' || a.type === 'signature') && a.imageUrl)
-        const loadedImages = new Map<string, HTMLImageElement>()
-        if (remImageAnns.length > 0) {
-          await Promise.all(
-            remImageAnns.map((ann) => {
-              return new Promise<void>((resolve) => {
-                const img = new Image()
-                img.crossOrigin = 'anonymous'
-                img.onload = () => {
-                  loadedImages.set(ann.id, img)
-                  resolve()
-                }
-                img.onerror = () => {
-                  resolve()
-                }
-                img.src = ann.imageUrl!
-              })
-            })
-          )
-        }
-
-        // High-resolution canvas (3.0x scaleFactor for ~300 DPI high-definition print quality)
+        const loadedImages = await loadImageMapForAnnotations(markupAnns)
         const scaleFactor = 3.0
         const offscreenCanvas = document.createElement('canvas')
-        offscreenCanvas.width = Math.floor(visibleWidth * scaleFactor)
-        offscreenCanvas.height = Math.floor(visibleHeight * scaleFactor)
+        offscreenCanvas.width = Math.max(1, Math.floor(visibleWidth * scaleFactor))
+        offscreenCanvas.height = Math.max(1, Math.floor(visibleHeight * scaleFactor))
 
         const ctx = offscreenCanvas.getContext('2d')
         if (ctx) {
@@ -1581,10 +1715,9 @@ export async function exportEditedPdf(
           drawAnnotationsToCanvas(ctx, markupAnns, visibleWidth, visibleHeight, loadedImages)
 
           const dataUrl = offscreenCanvas.toDataURL('image/png')
-          const pngImage = await newDoc.embedPng(dataUrl)
-
-          const originX = copiedPage.getX() || 0
-          const originY = copiedPage.getY() || 0
+          offscreenCanvas.width = 0
+          offscreenCanvas.height = 0
+          const pngImage = await targetDoc.embedPng(dataUrl)
 
           if (pageRotation === 0) {
             copiedPage.drawImage(pngImage, {
@@ -1621,12 +1754,34 @@ export async function exportEditedPdf(
         }
       }
     }
+
+    // 6. Document-level vector overlays (Watermark, Headers/Footers, Page Numbers)
+    drawDocumentOverlaysToPdfPage(
+      copiedPage,
+      stampFontRegular,
+      stampFontBold,
+      i,
+      pages.length,
+      pageRotation,
+      options?.watermark,
+      options?.pageNumbers,
+      options?.headerFooter
+    )
   }
 
-  let outputBytes = await newDoc.save()
+  // Apply metadata edits / strip if configured
+  if (options?.stripMetadata) {
+    applyPdfMetadata(targetDoc, null, true)
+  } else if (options?.metadata) {
+    applyPdfMetadata(targetDoc, options.metadata, false)
+  }
 
-  // Apply PDF Security (Encryption, Passwords, Permissions) if enabled
-  if (securitySettings && securitySettings.enabled) {
+  options?.onProgress?.(85, 'Compiling optimized PDF document...')
+  let outputBytes = await targetDoc.save({ useObjectStreams: true })
+
+  // Apply PDF Security (Encryption, Passwords, Permissions) if enabled & not removing encryption
+  if (securitySettings && securitySettings.enabled && !securitySettings.removeExistingEncryption) {
+    options?.onProgress?.(92, `Encrypting document (${securitySettings.algorithm})...`)
     try {
       const userPassword = securitySettings.userPassword || ''
       const ownerPassword = securitySettings.ownerPassword || securitySettings.userPassword || ''
@@ -1650,23 +1805,194 @@ export async function exportEditedPdf(
     }
   }
 
-  // Trigger browser download if running in browser window and triggerDownload is true
-  if (triggerDownload && typeof window !== 'undefined' && typeof document !== 'undefined') {
-    const outputBlob = new Blob([outputBytes as unknown as BlobPart], { type: 'application/pdf' })
-    const downloadUrl = URL.createObjectURL(outputBlob)
-
-    const downloadLink = document.createElement('a')
-    const finalName = sanitizePdfFileName(originalFileName)
-    downloadLink.href = downloadUrl
-    downloadLink.download = finalName
-    document.body.appendChild(downloadLink)
-    downloadLink.click()
-    document.body.removeChild(downloadLink)
-
-    setTimeout(() => URL.revokeObjectURL(downloadUrl), 5000)
+  options?.onProgress?.(100, 'Export complete!')
+  if (triggerDownload) {
+    triggerBinaryDownload(outputBytes, sanitizePdfFileName(originalFileName), 'application/pdf')
   }
 
   return outputBytes
+}
+
+/**
+ * Opens an in-memory PDF byte buffer as an isolated temporary PDF.js document proxy.
+ * Callers must pass the returned proxy to destroyPdfDocSafely() in a finally block.
+ */
+export async function loadTempPdfProxy(pdfBytes: Uint8Array): Promise<pdfjsLib.PDFDocumentProxy> {
+  const loadingTask = pdfjsLib.getDocument({
+    data: new Uint8Array(pdfBytes.slice(0)),
+    cMapUrl: getLocalAssetUrl('pdfjs/cmaps/'),
+    cMapPacked: true,
+    standardFontDataUrl: getLocalAssetUrl('pdfjs/standard_fonts/'),
+  })
+  return await loadingTask.promise
+}
+
+/**
+ * Renders a page from an already-exported/flattened PDF.js document proxy onto a data URL
+ * honoring baked page rotation, CropBox, flattened form values, annotations, and overlays.
+ */
+export async function renderExportedPageToDataUrl(
+  pdfDoc: pdfjsLib.PDFDocumentProxy,
+  pageIndex: number,
+  options: { format: 'image/png' | 'image/jpeg'; scale: number; quality?: number } = {
+    format: 'image/png',
+    scale: 1.5,
+  }
+): Promise<{ dataUrl: string; widthPt: number; heightPt: number }> {
+  const page = await pdfDoc.getPage(pageIndex + 1)
+  const unscaled = page.getViewport({ scale: 1.0 })
+  const viewport = page.getViewport({ scale: options.scale })
+  const tempCanvas = document.createElement('canvas')
+  tempCanvas.width = Math.max(1, Math.floor(viewport.width))
+  tempCanvas.height = Math.max(1, Math.floor(viewport.height))
+  const ctx = tempCanvas.getContext('2d')
+  if (!ctx) throw new Error('Could not get 2D canvas context')
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, tempCanvas.width, tempCanvas.height)
+  // @ts-expect-error - PDF.js v6 types support
+  await page.render({ canvasContext: ctx, viewport }).promise
+  const dataUrl = tempCanvas.toDataURL(options.format, options.quality ?? 0.92)
+  tempCanvas.width = 0
+  tempCanvas.height = 0
+  return {
+    dataUrl,
+    widthPt: unscaled.width,
+    heightPt: unscaled.height,
+  }
+}
+
+/**
+ * Renders a single PDF page with annotations & document overlays onto a data URL
+ * for compression or PDF-to-image export.
+ */
+export async function renderCompositePageToDataUrl(
+  primaryPdfDoc: pdfjsLib.PDFDocumentProxy,
+  pageItem: PDFPageItem,
+  pageIndex: number,
+  totalPages: number,
+  annotations: Annotation[],
+  sourceDocs?: Record<string, SourcePdfDocument>,
+  options: {
+    format: 'image/png' | 'image/jpeg'
+    scale: number
+    quality?: number
+    watermark?: WatermarkSettings | null
+    pageNumbers?: PageNumberSettings | null
+    headerFooter?: HeaderFooterSettings | null
+  } = { format: 'image/png', scale: 2.0 }
+): Promise<{ dataUrl: string; widthPt: number; heightPt: number }> {
+  const docToRender =
+    (pageItem.sourceDocId && sourceDocs?.[pageItem.sourceDocId]?.pdfDoc) || primaryPdfDoc
+  const tempCanvas = document.createElement('canvas')
+  const { width, height } = await renderPdfPageToCanvas(
+    docToRender,
+    pageItem.originalIndex,
+    pageItem.rotation,
+    options.scale,
+    tempCanvas,
+    pageItem.isBlank,
+    pageItem.width,
+    pageItem.height,
+    {
+      crop: pageItem.crop,
+      marginPt: pageItem.marginPt,
+      targetPageSize: pageItem.targetPageSize,
+    }
+  )
+
+  const ctx = tempCanvas.getContext('2d')
+  if (ctx) {
+    const dpr = window.devicePixelRatio || 1
+    ctx.setTransform(dpr * options.scale, 0, 0, dpr * options.scale, 0, 0)
+    const logicalW = width / options.scale
+    const logicalH = height / options.scale
+    const pageAnns = annotations.filter((a) => a.pageIndex === pageIndex)
+    const loadedImages = await loadImageMapForAnnotations(pageAnns)
+    drawAnnotationsToCanvas(ctx, pageAnns, logicalW, logicalH, loadedImages)
+    drawDocumentOverlaysToCanvas(
+      ctx,
+      logicalW,
+      logicalH,
+      pageIndex,
+      totalPages,
+      options.watermark,
+      options.pageNumbers,
+      options.headerFooter
+    )
+  }
+
+  const dataUrl = tempCanvas.toDataURL(options.format, options.quality ?? 0.92)
+  tempCanvas.width = 0
+  tempCanvas.height = 0
+
+  return {
+    dataUrl,
+    widthPt: width / options.scale,
+    heightPt: height / options.scale,
+  }
+}
+
+/**
+ * Exports selected pages as PNG or JPG images with all annotations & overlays rendered.
+ */
+export async function exportPagesAsImages(
+  primaryPdfDoc: pdfjsLib.PDFDocumentProxy,
+  pages: PDFPageItem[],
+  annotations: Annotation[],
+  baseFileName: string,
+  pageIndices: number[],
+  options: {
+    format: 'png' | 'jpg'
+    scale: number
+    quality?: number
+    sourceDocs?: Record<string, SourcePdfDocument>
+    watermark?: WatermarkSettings | null
+    pageNumbers?: PageNumberSettings | null
+    headerFooter?: HeaderFooterSettings | null
+    onProgress?: (percent: number, message: string) => void
+  }
+): Promise<number> {
+  const mime = options.format === 'jpg' ? 'image/jpeg' : 'image/png'
+  const baseName = baseFileName.replace(/\.[^/.]+$/, '') || 'document'
+  let exportedCount = 0
+
+  for (let i = 0; i < pageIndices.length; i++) {
+    const pageIdx = pageIndices[i]
+    const pageItem = pages[pageIdx]
+    if (!pageItem) continue
+
+    const pct = Math.round(((i + 1) / Math.max(1, pageIndices.length)) * 100)
+    options.onProgress?.(pct, `Rendering page ${pageIdx + 1} as ${options.format.toUpperCase()}...`)
+
+    const { dataUrl } = await renderCompositePageToDataUrl(
+      primaryPdfDoc,
+      pageItem,
+      pageIdx,
+      pages.length,
+      annotations,
+      options.sourceDocs,
+      {
+        format: mime,
+        scale: options.scale,
+        quality: options.quality ?? 0.92,
+        watermark: options.watermark,
+        pageNumbers: options.pageNumbers,
+        headerFooter: options.headerFooter,
+      }
+    )
+
+    const res = await fetch(dataUrl)
+    const blob = await res.blob()
+    const ext = options.format === 'jpg' ? 'jpg' : 'png'
+    triggerBinaryDownload(blob, `${baseName}_page_${pageIdx + 1}.${ext}`, mime)
+    exportedCount++
+
+    if (pageIndices.length > 1) {
+      await new Promise((r) => setTimeout(r, 250))
+    }
+  }
+
+  return exportedCount
 }
 
 /**

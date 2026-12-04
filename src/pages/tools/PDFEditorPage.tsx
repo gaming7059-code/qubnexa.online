@@ -31,13 +31,11 @@ export const PDFEditorPage: React.FC = () => {
   }
 
   const howToUseSteps = [
-    'Open your PDF document: Drag and drop your file into the editor workspace, click "Browse PDF File", or select "Try with Sample PDF" for instant testing. Password-protected files can be unlocked by entering your document password.',
-    'Select an editing or annotation tool: Choose from vector text replacement, textboxes, freehand pen, highlighter, underline, strikethrough, geometric shapes (rectangles, circles, lines, arrows), sticky notes, image stamps, or digital signatures.',
-    'Customize typography & colors: Adjust standard font families (Helvetica, Times Roman, Courier), font sizes, text alignments, line spacing, stroke thickness, fill colors, and opacity using the contextual styling toolbar.',
-    'Add digital signatures & image stamps: Draw a handwritten signature on the digital canvas, type your name using stylized calligraphic scripts, or upload an image signature. Insert external JPG or PNG images with interactive cropping and rotation.',
-    'Organize and manage pages: Use the sidebar thumbnail panel or Page Organizer to rotate pages by 90° increments, reorder pages via drag-and-drop, duplicate pages, delete unwanted pages, or insert clean blank pages.',
-    'Find and replace text: Use the Find & Replace tool to search for specific words or phrases across all pages and replace them automatically with formatted vector text overlays.',
-    'Configure security & download: Optionally protect your file with standard AES-256 (default) or RC4 encryption by setting a document open password or permissions password, then click "Download PDF" to export your edited document locally.',
+    'Open or create a PDF: Drag and drop a PDF file (up to 100 MB, validated locally), click "Browse PDF File", convert images directly via "Images to PDF", or click "Try with Sample PDF". Protected PDFs unlock locally when you enter your password.',
+    'Edit & annotate: Add vector text, boxed text, freehand pen, highlighters, underlines, strikethroughs, geometric shapes, sticky notes, rubber stamps (APPROVED, CONFIDENTIAL, DRAFT), cropped images, or reusable digital signatures. Use "Edit PDF Text" to conceal and replace detected text spans cleanly.',
+    'Fill interactive PDF forms: Detected AcroForm text inputs, checkboxes, radio buttons, and dropdowns appear interactively on the page and in the Forms panel. Keep them editable or flatten values upon export.',
+    'Organize & transform pages: Reorder pages by dragging cards in the thumbnail sidebar or Page Organizer, rotate, duplicate, delete, insert blank pages, merge multiple PDFs, split by range, crop edges, add margins, or normalize page sizes.',
+    'Apply utilities, compression & security: Add custom watermarks, dynamic page numbers, headers/footers, edit or strip metadata, compress PDFs (Lossless Structure, Balanced, or Strong) with live preview, export pages to PNG/JPG, or configure AES-256 encryption / save an authorized unlocked copy.',
   ]
 
   const formulas = [
@@ -145,9 +143,14 @@ export const PDFEditorPage: React.FC = () => {
         'Yes. If you know the password of an encrypted PDF, you can unlock and edit it locally. You can also encrypt any PDF with AES-256 (default) or legacy RC4, configuring an open password and an owner permissions password for printing, editing, and copying. Note that open passwords encrypt document streams, whereas permission restrictions depend on standard PDF viewer compliance.',
     },
     {
+      question: 'Can I fill PDF forms and export edited PDFs or images?',
+      answer:
+        'Yes. Standard AcroForm fields (text inputs, checkboxes, radio buttons, dropdowns) can be filled directly in the editor and saved editable or flattened. Dynamic legacy Adobe XFA scripts are not supported. You can also export pages to PNG or JPG images, convert images into PDFs, and optimize PDF size using Lossless Structure, Balanced, or Strong compression modes with visual preview.',
+    },
+    {
       question: 'What are the file size and page count limits?',
       answer:
-        'The application enforces no fixed software limit on file size or page count. However, because all parsing, rendering, and PDF compilation run entirely in client-side browser memory (RAM), very large documents (e.g. hundreds of scanned pages or multi-gigabyte files) may encounter browser memory limits or run slower on resource-constrained devices.',
+        'To protect browser stability and prevent memory exhaustion, the editor validates the %PDF- file signature and enforces a 100 MB file-size limit and 500-page safety limit per document. Very large multi-page operations run slower on constrained devices.',
     },
     {
       question: 'Will editing my PDF reduce the quality of existing images or text?',

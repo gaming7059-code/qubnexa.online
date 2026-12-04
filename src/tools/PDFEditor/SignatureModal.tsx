@@ -10,6 +10,7 @@ import {
   Trash2,
   Sparkles,
 } from 'lucide-react'
+import { ModalPortal } from './ModalPortal'
 import type { SavedSignature } from './types'
 
 interface SignatureModalProps {
@@ -397,6 +398,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
   if (!isOpen) return null
 
   return (
+    <ModalPortal>
     <div
       role="dialog"
       aria-modal="true"
@@ -824,5 +826,6 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({
         </div>
       </div>
     </div>
+    </ModalPortal>
   )
 }

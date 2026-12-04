@@ -14,7 +14,15 @@ import {
   RefreshCw,
   StickyNote,
 } from 'lucide-react'
-import type { Annotation, EditorToolMode, Point, DetectedTextItem, ImageCropData } from './types'
+import type {
+  Annotation,
+  EditorToolMode,
+  Point,
+  DetectedTextItem,
+  ImageCropData,
+  StampPreset,
+} from './types'
+import { validateRasterImageFile } from './pdfSecurityAndValidation'
 import { ImageCropModal } from './ImageCropModal'
 
 interface AnnotationLayerProps {
@@ -30,10 +38,25 @@ interface AnnotationLayerProps {
   selectedAnnotationId: string | null
   detectedTextItems?: DetectedTextItem[]
   highlightedMatchId?: string | null
+  textDefaults?: {
+    fontFamily?: string
+    textAlign?: 'left' | 'center' | 'right'
+    isBold?: boolean
+    isItalic?: boolean
+    isUnderline?: boolean
+    opacity?: number
+  }
+  stampDefaults?: {
+    preset: StampPreset | 'CUSTOM'
+    text: string
+    color: string
+    includeDate: boolean
+  }
   onSelectAnnotation: (id: string | null) => void
   onAddAnnotation: (ann: Annotation) => void
   onUpdateAnnotation: (ann: Annotation) => void
   onDeleteAnnotation: (id: string) => void
+  onNotifyError?: (message: string) => void
 }
 
 let annotationCounter = 0
@@ -55,10 +78,13 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
   selectedAnnotationId,
   detectedTextItems = [],
   highlightedMatchId = null,
+  textDefaults,
+  stampDefaults,
   onSelectAnnotation,
   onAddAnnotation,
   onUpdateAnnotation,
   onDeleteAnnotation,
+  onNotifyError,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null)
 
@@ -136,9 +162,16 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
     }
   }
 
-  const handleReplaceImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleReplaceImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file || !replacingTargetId) return
+
+    const validation = await validateRasterImageFile(file)
+    if (!validation.valid) {
+      onNotifyError?.(validation.error || 'Unsupported image file.')
+      setReplacingTargetId(null)
+      return
+    }
 
     const targetAnn = annotations.find((a) => a.id === replacingTargetId)
     if (!targetAnn) return
@@ -424,6 +457,29 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
       return
     }
 
+    if (activeTool === 'stamp') {
+      const id = generateAnnotationId()
+      const newAnn: Annotation = {
+        id,
+        pageIndex,
+        type: 'stamp',
+        x: Math.max(0.02, Math.min(0.72, pt.x - 0.13)),
+        y: Math.max(0.02, Math.min(0.88, pt.y - 0.04)),
+        width: 0.26,
+        height: 0.085,
+        text: stampDefaults?.text || 'APPROVED',
+        stampPreset: stampDefaults?.preset || 'APPROVED',
+        stampIncludeDate: stampDefaults?.includeDate ?? true,
+        color: stampDefaults?.color || '#16a34a',
+        strokeColor: stampDefaults?.color || '#16a34a',
+        rotation: -10,
+        opacity: 0.9,
+      }
+      onAddAnnotation(newAnn)
+      onSelectAnnotation(id)
+      return
+    }
+
     if (
       activeTool === 'rectangle' ||
       activeTool === 'circle' ||
@@ -444,6 +500,9 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
       const id = generateAnnotationId()
       const isBox = activeTool === 'textbox'
       const initialText = 'Type text...'
+      const fam = textDefaults?.fontFamily || 'Helvetica'
+      const isMono = /mono|courier/i.test(fam)
+      const isSer = !isMono && /serif|times/i.test(fam)
       const newAnn: Annotation = {
         id,
         pageIndex,
@@ -456,6 +515,14 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
         fontSize,
         color: selectedColor,
         backgroundColor: isBox ? '#ffffff' : 'transparent',
+        fontFamily: fam,
+        isMonospace: isMono,
+        isSerif: isSer,
+        isBold: textDefaults?.isBold ?? false,
+        isItalic: textDefaults?.isItalic ?? false,
+        isUnderline: textDefaults?.isUnderline ?? false,
+        textAlign: textDefaults?.textAlign || 'left',
+        opacity: textDefaults?.opacity ?? 1.0,
       }
       onAddAnnotation(newAnn)
       onSelectAnnotation(id)
@@ -1524,11 +1591,35 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
               </div>
             )}
 
+            {ann.type === 'stamp' && (
+              <div
+                className="w-full h-full flex flex-col items-center justify-center rounded border-[3px] px-2 py-1 select-none"
+                style={{
+                  minHeight: '32px',
+                  borderColor: ann.color || ann.strokeColor || '#dc2626',
+                  color: ann.color || ann.strokeColor || '#dc2626',
+                  opacity: ann.opacity !== undefined ? ann.opacity : 0.9,
+                  transform: `rotate(${ann.rotation ?? -10}deg)`,
+                  boxShadow: `inset 0 0 0 2px white, inset 0 0 0 3.5px ${ann.color || ann.strokeColor || '#dc2626'}`,
+                }}
+              >
+                <span className="font-black tracking-widest uppercase leading-none text-xs sm:text-sm truncate max-w-full">
+                  {ann.text || ann.stampPreset || 'APPROVED'}
+                </span>
+                {ann.stampIncludeDate && (
+                  <span className="font-mono font-semibold text-[9px] mt-0.5 leading-none">
+                    {new Date().toISOString().slice(0, 10)}
+                  </span>
+                )}
+              </div>
+            )}
+
             {ann.type === 'rectangle' && (
               <div
                 className="w-full h-full"
                 style={{
                   minHeight: '12px',
+                  opacity: ann.opacity !== undefined ? ann.opacity : 1.0,
                   border:
                     ann.strokeWidth && ann.strokeWidth > 0 && ann.strokeColor !== 'transparent'
                       ? `${(ann.strokeWidth || 3) * scale}px solid ${ann.strokeColor || '#2563eb'}`
@@ -1543,6 +1634,7 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
                 className="w-full h-full rounded-full"
                 style={{
                   minHeight: '24px',
+                  opacity: ann.opacity !== undefined ? ann.opacity : 1.0,
                   border: `${(ann.strokeWidth || 3) * scale}px solid ${ann.strokeColor || '#2563eb'}`,
                   backgroundColor: ann.fillColor || 'transparent',
                 }}
@@ -1659,8 +1751,9 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
                 style={{
                   backgroundColor: ann.backgroundColor || 'transparent',
                   color: ann.color || '#0f172a',
+                  opacity: ann.opacity !== undefined ? ann.opacity : 1.0,
                   fontSize: `${(ann.fontSize || 14) * scale}px`,
-                  fontWeight: ann.isPdfTextReplacement ? (ann.isBold ? 'bold' : 'normal') : 'bold',
+                  fontWeight: ann.isBold ? 'bold' : 'normal',
                   fontStyle: ann.isItalic ? 'italic' : 'normal',
                   textDecoration: ann.isUnderline ? 'underline' : 'none',
                   textAlign: ann.textAlign || 'left',
@@ -2074,7 +2167,7 @@ export const AnnotationLayer: React.FC<AnnotationLayerProps> = ({
       <input
         type="file"
         ref={replaceImageInputRef}
-        accept="image/*"
+        accept=".png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif"
         onChange={handleReplaceImageFile}
         className="hidden"
       />

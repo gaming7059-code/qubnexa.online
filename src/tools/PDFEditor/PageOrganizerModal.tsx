@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
+import { ModalPortal } from './ModalPortal'
 import {
   X,
   LayoutGrid,
@@ -18,6 +19,8 @@ import {
   Loader2,
   FileText,
   AlertCircle,
+  GripVertical,
+  ImagePlus,
 } from 'lucide-react'
 import type { PDFPageItem, Annotation, SourcePdfDocument } from './types'
 import {
@@ -25,8 +28,11 @@ import {
   loadPdfData,
   exportSelectedPagesPdf,
   splitPdf,
+  PasswordRequiredError,
   type SplitRange,
+  type LoadedPdfResult,
 } from './pdfEngine'
+import { imagesToPdfBytes } from './pdfUtilitiesEngine'
 
 interface PageOrganizerModalProps {
   isOpen: boolean
@@ -62,6 +68,9 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   const [isProcessing, setIsProcessing] = useState(false)
   const [processingMessage, setProcessingMessage] = useState('')
   const [dialogError, setDialogError] = useState<string | null>(null)
+  const [dragFromIdx, setDragFromIdx] = useState<number | null>(null)
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null)
+  const [confirmDeleteTargets, setConfirmDeleteTargets] = useState<number[] | null>(null)
 
   // Dialog State: Add Blank Page
   const [blankPagePreset, setBlankPagePreset] = useState<'a4-portrait' | 'a4-landscape' | 'letter-portrait' | 'letter-landscape'>('a4-portrait')
@@ -69,8 +78,12 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
 
   // Dialog State: Insert PDF
   const insertFileInputRef = useRef<HTMLInputElement | null>(null)
+  const imagePagesInputRef = useRef<HTMLInputElement | null>(null)
   const [insertedFile, setInsertedFile] = useState<File | null>(null)
+  const [insertedLoadedResult, setInsertedLoadedResult] = useState<LoadedPdfResult | null>(null)
   const [insertedFilePageCount, setInsertedFilePageCount] = useState<number>(0)
+  const [insertPassword, setInsertPassword] = useState<string>('')
+  const [insertNeedsPassword, setInsertNeedsPassword] = useState<boolean>(false)
   const [insertPageRange, setInsertPageRange] = useState<string>('all')
   const [insertPdfPos, setInsertPdfPos] = useState<'after' | 'before' | 'start' | 'end'>('after')
 
@@ -189,37 +202,27 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
     setSelectedIndices(targets.map((idx, i) => idx + 1 + i))
   }
 
-  // Delete selected pages
-  const handleDeleteSelected = () => {
-    const targets = (selectedIndices.length > 0 ? selectedIndices : [currentPageIndex]).sort((a, b) => a - b)
-    if (targets.length >= pages.length) {
-      alert('Cannot delete all pages in the document. At least 1 page must remain.')
+  // Delete selected pages (opens in-app confirmation modal)
+  const executeDeleteTargets = (targets: number[]) => {
+    if (targets.length === 0 || targets.length >= pages.length) {
+      setDialogError('Cannot delete all pages in the document. At least 1 page must remain.')
+      setConfirmDeleteTargets(null)
       return
     }
 
-    if (
-      !window.confirm(
-        `Are you sure you want to delete ${targets.length} ${
-          targets.length === 1 ? 'page' : 'pages'
-        }?`
-      )
-    ) {
-      return
-    }
+    const sortedTargets = [...targets].sort((a, b) => a - b)
+    const newPages = pages.filter((_, i) => !sortedTargets.includes(i))
 
-    const newPages = pages.filter((_, i) => !targets.includes(i))
-
-    // Build index remapping
     const indexMap = new Map<number, number>()
     let currentNewIdx = 0
     pages.forEach((_, oldIdx) => {
-      if (!targets.includes(oldIdx)) {
+      if (!sortedTargets.includes(oldIdx)) {
         indexMap.set(oldIdx, currentNewIdx++)
       }
     })
 
     const newAnns = annotations
-      .filter((a) => !targets.includes(a.pageIndex))
+      .filter((a) => !sortedTargets.includes(a.pageIndex))
       .map((a) => ({
         ...a,
         pageIndex: indexMap.get(a.pageIndex) ?? 0,
@@ -228,6 +231,35 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
     onUpdatePagesAndAnnotations(newPages, newAnns)
     setSelectedIndices([0])
     onSelectPage(0)
+    setConfirmDeleteTargets(null)
+  }
+
+  const handleDeleteSelected = () => {
+    const targets = (selectedIndices.length > 0 ? selectedIndices : [currentPageIndex]).sort((a, b) => a - b)
+    if (targets.length >= pages.length) {
+      setDialogError('Cannot delete all pages in the document. At least 1 page must remain.')
+      return
+    }
+    setDialogError(null)
+    setConfirmDeleteTargets(targets)
+  }
+
+  // Drag-and-drop reorder page across grid positions
+  const handleDropReorderPage = (fromIdx: number, toIdx: number) => {
+    setDragFromIdx(null)
+    setDragOverIdx(null)
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= pages.length || toIdx >= pages.length) {
+      return
+    }
+    const newPages = [...pages]
+    const [moved] = newPages.splice(fromIdx, 1)
+    newPages.splice(toIdx, 0, moved)
+    const newAnns = reorderAnns(fromIdx, toIdx, annotations)
+    onUpdatePagesAndAnnotations(newPages, newAnns)
+    setSelectedIndices([toIdx])
+    if (currentPageIndex === fromIdx) {
+      onSelectPage(toIdx)
+    }
   }
 
   // Move page left / right in organizer
@@ -290,24 +322,76 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   }
 
   // 2. INSERT PDF PAGES
-  const handleInsertFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
+  const analyzeInsertFile = async (file: File, password?: string) => {
     try {
       setIsProcessing(true)
       setProcessingMessage('Analyzing PDF file...')
       setDialogError(null)
 
-      const result = await loadPdfData(file)
+      const result = await loadPdfData(file, password)
       setInsertedFile(file)
+      setInsertedLoadedResult(result)
       setInsertedFilePageCount(result.pages.length)
       setInsertPageRange(`1-${result.pages.length}`)
+      setInsertNeedsPassword(false)
+      setInsertPassword('')
     } catch (err) {
-      console.error(err)
-      setDialogError('Could not load this PDF file. Please ensure it is a valid document.')
+      if (err instanceof PasswordRequiredError) {
+        setInsertedFile(file)
+        setInsertedLoadedResult(null)
+        setInsertNeedsPassword(true)
+        setDialogError(err.message)
+      } else {
+        setDialogError(err instanceof Error ? err.message : 'Could not load this PDF file.')
+      }
     } finally {
       setIsProcessing(false)
-      e.target.value = ''
+    }
+  }
+
+  const handleInsertFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    await analyzeInsertFile(file)
+  }
+
+  const handleImportImagesAsPages = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || [])
+    e.target.value = ''
+    if (files.length === 0) return
+
+    setIsProcessing(true)
+    setProcessingMessage('Converting images into PDF pages...')
+    setDialogError(null)
+    try {
+      const bytes = await imagesToPdfBytes(files, { pageSize: 'fit', marginPt: 12 })
+      const pdfFile = new File([bytes as unknown as BlobPart], 'imported_images.pdf', { type: 'application/pdf' })
+      const result = await loadPdfData(pdfFile)
+      const docId = `doc-imgpages-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      if (onRegisterSourceDoc) {
+        onRegisterSourceDoc({
+          id: docId,
+          name: pdfFile.name,
+          pdfDoc: result.pdfDoc,
+          arrayBuffer: result.arrayBuffer,
+        })
+      }
+      const added: PDFPageItem[] = result.pages.map((p, idx) => ({
+        id: `page-img-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        originalIndex: idx,
+        rotation: 0,
+        width: p.width,
+        height: p.height,
+        sourceDocId: docId,
+      }))
+      const newPages = [...pages, ...added]
+      onUpdatePagesAndAnnotations(newPages, annotations)
+      setSelectedIndices(added.map((_, i) => pages.length + i))
+    } catch (err) {
+      setDialogError(err instanceof Error ? err.message : 'Failed to convert images to PDF pages.')
+    } finally {
+      setIsProcessing(false)
     }
   }
 
@@ -318,7 +402,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
     setDialogError(null)
 
     try {
-      const result = await loadPdfData(insertedFile)
+      const result = insertedLoadedResult || (await loadPdfData(insertedFile, insertPassword || undefined))
       const docId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
 
       if (onRegisterSourceDoc) {
@@ -391,6 +475,9 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       onSelectPage(insertIdx)
       setActiveDialog('none')
       setInsertedFile(null)
+      setInsertedLoadedResult(null)
+      setInsertNeedsPassword(false)
+      setInsertPassword('')
     } catch (err) {
       console.error(err)
       setDialogError('Failed to insert pages from the PDF document.')
@@ -450,7 +537,13 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       setMergeFiles([])
     } catch (err) {
       console.error(err)
-      setDialogError('Failed to merge PDF documents. Please check file format.')
+      setDialogError(
+        err instanceof PasswordRequiredError
+          ? `One of the selected PDFs is password-protected. Please unlock it first or insert via "Insert PDF".`
+          : err instanceof Error
+          ? err.message
+          : 'Failed to merge PDF documents. Please check file format.'
+      )
     } finally {
       setIsProcessing(false)
     }
@@ -459,12 +552,13 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   // 4. EXTRACT SELECTED PAGES
   const handleExecuteExtractSelected = async () => {
     if (selectedIndices.length === 0) {
-      alert('Please select at least 1 page to extract.')
+      setDialogError('Please select at least 1 page to extract.')
       return
     }
 
     setIsProcessing(true)
     setProcessingMessage('Extracting selected pages to new PDF...')
+    setDialogError(null)
 
     try {
       const sorted = [...selectedIndices].sort((a, b) => a - b)
@@ -481,7 +575,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       )
     } catch (err) {
       console.error(err)
-      alert('Failed to extract selected pages.')
+      setDialogError(err instanceof Error ? err.message : 'Failed to extract selected pages.')
     } finally {
       setIsProcessing(false)
     }
@@ -553,6 +647,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   if (!isOpen) return null
 
   return (
+    <ModalPortal>
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-950/70 backdrop-blur-sm animate-in fade-in duration-200">
       <div className="relative flex flex-col w-full max-w-6xl max-h-[92vh] rounded-3xl bg-white dark:bg-[#0B1020] shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden text-slate-900 dark:text-slate-100">
         {/* Top Header */}
@@ -648,6 +743,24 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
             >
               <Download className="h-4 w-4" />
               <span>Extract Selected ({selectedIndices.length})</span>
+            </button>
+
+            {/* Import Images as Pages */}
+            <input
+              ref={imagePagesInputRef}
+              type="file"
+              multiple
+              accept=".png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif"
+              onChange={handleImportImagesAsPages}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => imagePagesInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-semibold bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 cursor-pointer transition-colors"
+            >
+              <ImagePlus className="h-4 w-4" />
+              <span>Images → Pages</span>
             </button>
           </div>
 
@@ -753,19 +866,70 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
           </div>
         )}
 
+        {/* Dialog Alert Banner */}
+        {dialogError && activeDialog === 'none' && (
+          <div className="flex items-center justify-between gap-2 px-5 py-2 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-200 dark:border-rose-900/40 text-xs text-rose-700 dark:text-rose-300">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 flex-shrink-0" />
+              <span>{dialogError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDialogError(null)}
+              className="p-0.5 hover:bg-rose-200/50 rounded cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Main Grid Viewport */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-100/60 dark:bg-[#050814]/40">
+          <div className="mb-3 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+            <span>Tip: Drag and drop any page card to reorder, or Shift+Click to select a range.</span>
+          </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
             {pages.map((p, idx) => {
               const isSelected = selectedIndices.includes(idx)
               const isCurrent = idx === currentPageIndex
+              const isDragTarget = dragOverIdx === idx && dragFromIdx !== idx
 
               return (
                 <div
                   key={p.id}
+                  draggable
+                  onDragStart={(e) => {
+                    setDragFromIdx(idx)
+                    e.dataTransfer.effectAllowed = 'move'
+                    e.dataTransfer.setData('text/plain', String(idx))
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    if (dragOverIdx !== idx) setDragOverIdx(idx)
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverIdx === idx) setDragOverIdx(null)
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    const fromStr = e.dataTransfer.getData('text/plain')
+                    const fromIdx = dragFromIdx !== null ? dragFromIdx : parseInt(fromStr, 10)
+                    if (!Number.isNaN(fromIdx)) {
+                      handleDropReorderPage(fromIdx, idx)
+                    } else {
+                      setDragFromIdx(null)
+                      setDragOverIdx(null)
+                    }
+                  }}
+                  onDragEnd={() => {
+                    setDragFromIdx(null)
+                    setDragOverIdx(null)
+                  }}
                   onClick={(e) => toggleSelectPage(idx, e)}
                   className={`group relative flex flex-col rounded-2xl border-2 transition-all cursor-pointer bg-white dark:bg-[#0B1020] overflow-hidden shadow-xs hover:shadow-md ${
-                    isSelected
+                    isDragTarget
+                      ? 'border-cyan-500 ring-2 ring-cyan-500/40 scale-[1.02]'
+                      : isSelected
                       ? 'border-blue-600 ring-2 ring-blue-500/20 shadow-md'
                       : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                   }`}
@@ -773,6 +937,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                   {/* Top Bar on Thumbnail Card */}
                   <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0B1020]/70">
                     <div className="flex items-center gap-1.5">
+                      <GripVertical className="h-3.5 w-3.5 text-slate-300 dark:text-slate-600 cursor-grab" />
                       <button
                         type="button"
                         onClick={(e) => {
@@ -915,14 +1080,10 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                         onClick={(e) => {
                           e.stopPropagation()
                           if (pages.length <= 1) {
-                            alert('Cannot delete the only page in the document.')
+                            setDialogError('Cannot delete the only page in the document.')
                             return
                           }
-                          const newPages = pages.filter((_, i) => i !== idx)
-                          const newAnns = annotations
-                            .filter((a) => a.pageIndex !== idx)
-                            .map((a) => (a.pageIndex > idx ? { ...a, pageIndex: a.pageIndex - 1 } : a))
-                          onUpdatePagesAndAnnotations(newPages, newAnns)
+                          setConfirmDeleteTargets([idx])
                         }}
                         disabled={pages.length <= 1}
                         title="Delete this page"
@@ -1123,7 +1284,31 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                 )}
               </div>
 
-              {insertedFile && (
+              {insertedFile && insertNeedsPassword && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/40 space-y-2">
+                  <label className="block text-xs font-semibold text-amber-900 dark:text-amber-200">
+                    Enter Document Password to Unlock "{insertedFile.name}"
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={insertPassword}
+                      onChange={(e) => setInsertPassword(e.target.value)}
+                      placeholder="Document password"
+                      className="flex-1 px-3 py-1.5 text-xs rounded-xl border border-amber-300 dark:border-amber-800 bg-white dark:bg-[#11182D]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => analyzeInsertFile(insertedFile, insertPassword)}
+                      className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-amber-600 text-white hover:bg-amber-700 cursor-pointer"
+                    >
+                      Unlock
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {insertedFile && !insertNeedsPassword && (
                 <>
                   {/* Page Range */}
                   <div>
@@ -1404,6 +1589,40 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
           </div>
         )}
 
+        {/* SUB-MODAL 5: DELETE CONFIRMATION */}
+        {confirmDeleteTargets && (
+          <div className="absolute inset-0 z-30 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs animate-in fade-in">
+            <div className="w-full max-w-sm p-5 rounded-2xl bg-white dark:bg-[#0B1020] border border-slate-200 dark:border-slate-800 shadow-xl space-y-4">
+              <div className="flex items-center gap-2.5 text-rose-600 dark:text-rose-400 font-bold text-sm">
+                <Trash2 className="h-5 w-5" />
+                <span>
+                  Delete {confirmDeleteTargets.length}{' '}
+                  {confirmDeleteTargets.length === 1 ? 'Page' : 'Pages'}?
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                This removes the selected {confirmDeleteTargets.length === 1 ? 'page' : 'pages'} and its annotations from your active workspace (you can still undo with Ctrl+Z).
+              </p>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteTargets(null)}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#16203B] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => executeDeleteTargets(confirmDeleteTargets)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-sm cursor-pointer"
+                >
+                  Confirm Delete
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Footer */}
         <div className="flex items-center justify-between px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0B1020]/80 text-xs">
           <div className="text-slate-500 dark:text-slate-400">
@@ -1419,6 +1638,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
         </div>
       </div>
     </div>
+    </ModalPortal>
   )
 }
 
@@ -1465,7 +1685,12 @@ const PageThumbnail: React.FC<{
       canvas,
       false,
       page.width,
-      page.height
+      page.height,
+      {
+        crop: page.crop,
+        marginPt: page.marginPt,
+        targetPageSize: page.targetPageSize,
+      }
     )
       .then(() => {
         if (!cancelled) setRendered(true)

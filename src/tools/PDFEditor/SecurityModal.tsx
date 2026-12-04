@@ -15,14 +15,32 @@ import {
   Sliders,
   Sparkles,
   Info,
+  Droplets,
+  Tags,
 } from 'lucide-react'
-import type { PdfSecuritySettings } from './types'
+import type {
+  PdfDocumentInfo,
+  PdfMetadata,
+  PdfSecuritySettings,
+  WatermarkSettings,
+} from './types'
+import { ModalPortal } from './ModalPortal'
+
+type SecurityTab = 'security' | 'watermark' | 'metadata'
 
 interface SecurityModalProps {
   isOpen: boolean
+  initialTab?: SecurityTab
   onClose: () => void
   currentSettings: PdfSecuritySettings | null
   onSaveSettings: (settings: PdfSecuritySettings | null) => void
+  documentInfo?: PdfDocumentInfo
+  currentPageCount?: number
+  watermarkSettings: WatermarkSettings
+  onSaveWatermark: (settings: WatermarkSettings) => void
+  metadata: PdfMetadata
+  stripMetadata: boolean
+  onSaveMetadata: (metadata: PdfMetadata, stripAll: boolean) => void
 }
 
 function calculatePasswordStrength(pass: string): { label: string; percent: number; color: string } {
@@ -42,11 +60,29 @@ function calculatePasswordStrength(pass: string): { label: string; percent: numb
 
 export const SecurityModal: React.FC<SecurityModalProps> = ({
   isOpen,
+  initialTab = 'security',
   onClose,
   currentSettings,
   onSaveSettings,
+  documentInfo,
+  currentPageCount,
+  watermarkSettings,
+  onSaveWatermark,
+  metadata,
+  stripMetadata,
+  onSaveMetadata,
 }) => {
-  const [enabled, setEnabled] = useState<boolean>(() => currentSettings?.enabled ?? true)
+  const [activeTab, setActiveTab] = useState<SecurityTab>(initialTab)
+  const [prevInitialTab, setPrevInitialTab] = useState<SecurityTab>(initialTab)
+  if (initialTab !== prevInitialTab) {
+    setPrevInitialTab(initialTab)
+    setActiveTab(initialTab)
+  }
+
+  const [enabled, setEnabled] = useState<boolean>(() => currentSettings?.enabled ?? false)
+  const [removeExistingEncryption, setRemoveExistingEncryption] = useState<boolean>(
+    () => currentSettings?.removeExistingEncryption ?? false
+  )
   const [userPassword, setUserPassword] = useState<string>(() => currentSettings?.userPassword || '')
   const [ownerPassword, setOwnerPassword] = useState<string>(() => currentSettings?.ownerPassword || '')
   const [showUserPassword, setShowUserPassword] = useState<boolean>(false)
@@ -61,6 +97,13 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
   const [allowAnnotating, setAllowAnnotating] = useState<boolean>(() => currentSettings?.allowAnnotating ?? true)
   const [allowFillingForms, setAllowFillingForms] = useState<boolean>(() => currentSettings?.allowFillingForms ?? true)
   const [allowAssembly, setAllowAssembly] = useState<boolean>(() => currentSettings?.allowAssembly ?? false)
+
+  // Watermark local state
+  const [wmDraft, setWmDraft] = useState<WatermarkSettings>(() => watermarkSettings)
+
+  // Metadata local state
+  const [metaDraft, setMetaDraft] = useState<PdfMetadata>(() => metadata)
+  const [stripDraft, setStripDraft] = useState<boolean>(() => stripMetadata)
 
   const [validationError, setValidationError] = useState<string | null>(null)
 
@@ -83,7 +126,7 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
   const userStrength = calculatePasswordStrength(userPassword)
 
   const handleApply = () => {
-    if (enabled) {
+    if (activeTab === 'security' && enabled && !removeExistingEncryption) {
       if (!userPassword.trim() && !ownerPassword.trim()) {
         setValidationError('Please specify either an Open Password or a Master / Permissions Password.')
         return
@@ -91,7 +134,7 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
     }
 
     const settings: PdfSecuritySettings = {
-      enabled,
+      enabled: enabled && !removeExistingEncryption,
       userPassword: userPassword.trim() || undefined,
       ownerPassword: ownerPassword.trim() || undefined,
       algorithm,
@@ -102,9 +145,12 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
       allowAnnotating,
       allowFillingForms,
       allowAssembly,
+      removeExistingEncryption,
     }
 
-    onSaveSettings(enabled ? settings : null)
+    onSaveSettings(settings.enabled || removeExistingEncryption ? settings : null)
+    onSaveWatermark(wmDraft)
+    onSaveMetadata(metaDraft, stripDraft)
     onClose()
   }
 
@@ -114,6 +160,7 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
   }
 
   return (
+    <ModalPortal>
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
       <div className="relative w-full max-w-2xl bg-white dark:bg-[#0B1020] rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col max-h-[90vh] overflow-hidden">
         {/* Header */}
@@ -125,14 +172,14 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
             <div>
               <div className="flex items-center gap-2">
                 <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                  PDF Security & Permissions
+                  Security, Watermark & Metadata
                 </h3>
                 <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20">
                   Client-Side
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Protect your document with standard PDF encryption and permission restrictions.
+                Configure encryption passwords, document watermarks, and PDF metadata attributes locally.
               </p>
             </div>
           </div>
@@ -146,40 +193,114 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
           </button>
         </div>
 
+        {/* Suite Tabs */}
+        <div className="flex items-center gap-1.5 px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1020] text-xs overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => setActiveTab('security')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-semibold transition-all cursor-pointer ${
+              activeTab === 'security'
+                ? 'bg-blue-600 text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#16203B]'
+            }`}
+          >
+            <Lock className="h-3.5 w-3.5" />
+            <span>Passwords & Permissions</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('watermark')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-semibold transition-all cursor-pointer ${
+              activeTab === 'watermark'
+                ? 'bg-cyan-600 text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#16203B]'
+            }`}
+          >
+            <Droplets className="h-3.5 w-3.5" />
+            <span>Watermark{wmDraft.enabled ? ' (ON)' : ''}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('metadata')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-semibold transition-all cursor-pointer ${
+              activeTab === 'metadata'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#16203B]'
+            }`}
+          >
+            <Tags className="h-3.5 w-3.5" />
+            <span>Metadata & Info</span>
+          </button>
+        </div>
+
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          {/* Master Enable Protection Toggle */}
-          <div className="flex items-center justify-between p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#11182D]/40">
-            <div className="flex items-center gap-3">
-              <div
-                className={`p-2 rounded-xl ${
-                  enabled
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                {enabled ? <Lock className="h-5 w-5" /> : <Unlock className="h-5 w-5" />}
-              </div>
-              <div>
-                <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Enable PDF Password & Security
+          {activeTab === 'security' && (
+            <>
+              {/* Authorized Decryption Notice when opened from a protected source PDF */}
+              {documentInfo?.isEncryptedSource && (
+                <div className="p-4 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 text-xs space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-bold text-emerald-800 dark:text-emerald-300">
+                      <Unlock className="h-4 w-4" />
+                      <span>
+                        Authorized Unlock ({documentInfo.encryptionAlgorithm || 'Encrypted'} source opened with password)
+                      </span>
+                    </div>
+                    <label className="inline-flex items-center gap-2 cursor-pointer font-semibold text-emerald-900 dark:text-emerald-200">
+                      <input
+                        type="checkbox"
+                        checked={removeExistingEncryption}
+                        onChange={(e) => {
+                          setRemoveExistingEncryption(e.target.checked)
+                          if (e.target.checked) setEnabled(false)
+                        }}
+                        className="h-4 w-4 rounded text-emerald-600"
+                      />
+                      <span>Save Decrypted Copy (Remove Password)</span>
+                    </label>
+                  </div>
+                  <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80">
+                    Because you unlocked this document with valid credentials in this session, exporting without re-enabling encryption outputs an unlocked PDF copy.
+                  </p>
                 </div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Encrypt document and enforce printing & copying restrictions when exported.
-                </div>
-              </div>
-            </div>
+              )}
 
-            <label className="relative inline-flex items-center cursor-pointer">
-              <input
-                type="checkbox"
-                checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
-                className="sr-only peer"
-              />
-              <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600" />
-            </label>
-          </div>
+              {/* Master Enable Protection Toggle */}
+              <div className="flex items-center justify-between p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#11182D]/40">
+                <div className="flex items-center gap-3">
+                  <div
+                    className={`p-2 rounded-xl ${
+                      enabled
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {enabled ? <Lock className="h-5 w-5" /> : <Unlock className="h-5 w-5" />}
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Enable PDF Password & Security
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      Encrypt document and enforce printing & copying restrictions when exported.
+                    </div>
+                  </div>
+                </div>
+
+                <label className="relative inline-flex items-center cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enabled}
+                    onChange={(e) => {
+                      setEnabled(e.target.checked)
+                      if (e.target.checked) setRemoveExistingEncryption(false)
+                    }}
+                    className="sr-only peer"
+                  />
+                  <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600" />
+                </label>
+              </div>
 
           {validationError && (
             <div className="flex items-center gap-2 p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-700 dark:text-rose-400 text-xs font-medium">
@@ -523,6 +644,223 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
               </div>
             </div>
           )}
+            </>
+          )}
+
+          {activeTab === 'watermark' && (
+            <div className="space-y-5 text-xs">
+              <div className="flex items-center justify-between p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-[#11182D]/40">
+                <div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Enable Custom Watermark
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    Overlay crisp vector text watermark across selected pages with live preview.
+                  </div>
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={wmDraft.enabled}
+                    onChange={(e) => setWmDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
+                    className="sr-only peer"
+                  />
+                  <div className="w-11 h-6 bg-slate-300 rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-cyan-600" />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Watermark Text
+                  </label>
+                  <input
+                    type="text"
+                    value={wmDraft.text}
+                    onChange={(e) => setWmDraft((prev) => ({ ...prev, text: e.target.value }))}
+                    placeholder="CONFIDENTIAL"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#11182D]"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Placement Style
+                  </label>
+                  <select
+                    value={wmDraft.position}
+                    onChange={(e) =>
+                      setWmDraft((prev) => ({
+                        ...prev,
+                        position: e.target.value as WatermarkSettings['position'],
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#11182D]"
+                  >
+                    <option value="diagonal">Center Diagonal</option>
+                    <option value="center">Center Horizontal</option>
+                    <option value="tile">Tiled Grid Pattern</option>
+                    <option value="top">Top Header Band</option>
+                    <option value="bottom">Bottom Footer Band</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Font Size ({wmDraft.fontSize}px)
+                  </label>
+                  <input
+                    type="range"
+                    min={16}
+                    max={96}
+                    value={wmDraft.fontSize}
+                    onChange={(e) => setWmDraft((prev) => ({ ...prev, fontSize: Number(e.target.value) }))}
+                    className="w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Opacity ({Math.round(wmDraft.opacity * 100)}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={5}
+                    max={90}
+                    value={Math.round(wmDraft.opacity * 100)}
+                    onChange={(e) => setWmDraft((prev) => ({ ...prev, opacity: Number(e.target.value) / 100 }))}
+                    className="w-full"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Color
+                  </label>
+                  <input
+                    type="color"
+                    value={wmDraft.color}
+                    onChange={(e) => setWmDraft((prev) => ({ ...prev, color: e.target.value }))}
+                    className="h-9 w-20 rounded-lg border border-slate-300 dark:border-slate-700 cursor-pointer"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Apply to Pages
+                  </label>
+                  <select
+                    value={wmDraft.pageScope}
+                    onChange={(e) =>
+                      setWmDraft((prev) => ({
+                        ...prev,
+                        pageScope: e.target.value as WatermarkSettings['pageScope'],
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#11182D]"
+                  >
+                    <option value="all">All Pages</option>
+                    <option value="odd">Odd Pages Only</option>
+                    <option value="even">Even Pages Only</option>
+                    <option value="custom">Custom Page Range</option>
+                  </select>
+                </div>
+              </div>
+
+              {wmDraft.pageScope === 'custom' && (
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Custom Page Range (e.g. "1, 3-5")
+                  </label>
+                  <input
+                    type="text"
+                    value={wmDraft.customRange || ''}
+                    onChange={(e) => setWmDraft((prev) => ({ ...prev, customRange: e.target.value }))}
+                    placeholder="1-3, 5"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#11182D]"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'metadata' && (
+            <div className="space-y-5 text-xs">
+              {documentInfo && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#11182D]/50">
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wide text-slate-400">Pages</div>
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {currentPageCount ?? documentInfo.pageCount}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wide text-slate-400">Source Size</div>
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {(documentInfo.fileSize / 1024).toFixed(1)} KB
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wide text-slate-400">Form Fields</div>
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {documentInfo.formFieldCount} {documentInfo.hasXfaForm ? '(XFA detected)' : ''}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wide text-slate-400">Encryption</div>
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {documentInfo.isEncryptedSource
+                        ? documentInfo.encryptionAlgorithm || 'Protected'
+                        : 'None'}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between p-3.5 rounded-2xl border border-rose-200 dark:border-rose-900/40 bg-rose-500/5">
+                <div>
+                  <div className="font-bold text-slate-900 dark:text-white">
+                    Strip All Document Metadata on Export
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Removes Title, Author, Subject, Keywords, Creator, and Producer tags for privacy.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={stripDraft}
+                  onChange={(e) => setStripDraft(e.target.checked)}
+                  className="h-4 w-4 rounded text-rose-600 cursor-pointer"
+                />
+              </div>
+
+              {!stripDraft && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  {(
+                    [
+                      ['title', 'Title'],
+                      ['author', 'Author'],
+                      ['subject', 'Subject'],
+                      ['keywords', 'Keywords (comma separated)'],
+                      ['creator', 'Creator Application'],
+                      ['producer', 'PDF Producer'],
+                    ] as Array<[keyof PdfMetadata, string]>
+                  ).map(([key, label]) => (
+                    <div key={key}>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        {label}
+                      </label>
+                      <input
+                        type="text"
+                        value={metaDraft[key]}
+                        onChange={(e) =>
+                          setMetaDraft((prev) => ({ ...prev, [key]: e.target.value }))
+                        }
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#11182D]"
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Footer Actions */}
@@ -559,5 +897,6 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
         </div>
       </div>
     </div>
+    </ModalPortal>
   )
 }

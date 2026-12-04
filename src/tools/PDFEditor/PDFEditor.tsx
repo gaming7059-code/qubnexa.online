@@ -48,6 +48,17 @@ import {
   CheckCircle2,
   Info,
   Check,
+  Stamp,
+  Hash,
+  Gauge,
+  FileCheck2,
+  Bold,
+  Italic,
+  AlignLeft,
+  AlignCenter,
+  AlignRight,
+  GripVertical,
+  ImagePlus,
 } from 'lucide-react'
 import type {
   EditorToolMode,
@@ -57,6 +68,13 @@ import type {
   DetectedTextItem,
   SourcePdfDocument,
   PdfSecuritySettings,
+  PdfMetadata,
+  WatermarkSettings,
+  PageNumberSettings,
+  HeaderFooterSettings,
+  PdfFormValues,
+  PageCropMargins,
+  StampPreset,
 } from './types'
 import {
   loadPdfData,
@@ -67,12 +85,27 @@ import {
   PasswordRequiredError,
   type LoadedPdfResult,
 } from './pdfEngine'
+import { computeFitZoom } from './pdfCoordinates'
+import {
+  destroyPdfDocSafely,
+  validateRasterImageFile,
+} from './pdfSecurityAndValidation'
+import {
+  STAMP_PRESETS,
+  drawDocumentOverlaysToCanvas,
+  imagesToPdfBytes,
+} from './pdfUtilitiesEngine'
 import { AnnotationLayer } from './AnnotationLayer'
 import { FindAndReplaceModal } from './FindAndReplaceModal'
 import { SignatureModal } from './SignatureModal'
 import { PageOrganizerModal } from './PageOrganizerModal'
 import { SecurityModal } from './SecurityModal'
 import { PasswordPromptModal } from './PasswordPromptModal'
+import { PageToolsModal } from './PageToolsModal'
+import { OptimizeExportModal } from './OptimizeExportModal'
+import { FormsOverlay } from './FormsOverlay'
+import { FormsPanel } from './FormsPanel'
+import { ModalPortal } from './ModalPortal'
 
 const COLOR_PALETTE = [
   { name: 'Blue', value: '#2563eb' },
@@ -86,6 +119,52 @@ const COLOR_PALETTE = [
 
 const FONT_SIZES = [12, 14, 16, 20, 24, 32, 40]
 const STROKE_WIDTHS = [1, 2, 3, 5, 8, 12]
+
+const DEFAULT_WATERMARK: WatermarkSettings = {
+  enabled: false,
+  text: 'CONFIDENTIAL',
+  fontSize: 42,
+  color: '#64748b',
+  opacity: 0.25,
+  rotation: -45,
+  position: 'diagonal',
+  pageScope: 'all',
+  customRange: '',
+}
+
+const DEFAULT_PAGE_NUMBERS: PageNumberSettings = {
+  enabled: false,
+  position: 'bottom-center',
+  format: 'page-n-of-total',
+  startNumber: 1,
+  fontSize: 11,
+  color: '#334155',
+  marginPt: 24,
+  skipFirstPage: false,
+}
+
+const DEFAULT_HEADER_FOOTER: HeaderFooterSettings = {
+  enabled: false,
+  headerLeft: '',
+  headerCenter: '',
+  headerRight: '',
+  footerLeft: '',
+  footerCenter: '',
+  footerRight: '',
+  fontSize: 10,
+  color: '#475569',
+  marginPt: 22,
+  skipFirstPage: false,
+}
+
+const EMPTY_METADATA: PdfMetadata = {
+  title: '',
+  author: '',
+  subject: '',
+  keywords: '',
+  creator: '',
+  producer: '',
+}
 
 function formatFileSize(bytes: number): string {
   if (bytes === 0) return '0 Bytes'
@@ -171,7 +250,12 @@ const SidebarThumbnail: React.FC<{
       canvas,
       false,
       page.width,
-      page.height
+      page.height,
+      {
+        crop: page.crop,
+        marginPt: page.marginPt,
+        targetPageSize: page.targetPageSize,
+      }
     )
       .then(() => {
         if (!cancelled) setRendered(true)
@@ -243,10 +327,44 @@ export const PDFEditor: React.FC = () => {
   // Security & Password Protection state
   const [securitySettings, setSecuritySettings] = useState<PdfSecuritySettings | null>(null)
   const [isSecurityModalOpen, setIsSecurityModalOpen] = useState<boolean>(false)
+  const [securityInitialTab, setSecurityInitialTab] = useState<'security' | 'watermark' | 'metadata'>('security')
   const [isPasswordPromptOpen, setIsPasswordPromptOpen] = useState<boolean>(false)
   const [pendingProtectedFile, setPendingProtectedFile] = useState<File | null>(null)
   const [passwordPromptError, setPasswordPromptError] = useState<string | null>(null)
   const [isUnlocking, setIsUnlocking] = useState<boolean>(false)
+
+  // Suite features: Typography, Stamps, Overlays, Utilities, Forms, Compression
+  const [textFontFamily, setTextFontFamily] = useState<string>('Helvetica')
+  const [textAlign, setTextAlign] = useState<'left' | 'center' | 'right'>('left')
+  const [textIsBold, setTextIsBold] = useState<boolean>(false)
+  const [textIsItalic, setTextIsItalic] = useState<boolean>(false)
+  const [textIsUnderline, setTextIsUnderline] = useState<boolean>(false)
+  const [toolOpacity, setToolOpacity] = useState<number>(1.0)
+  const [stampPreset, setStampPreset] = useState<StampPreset | 'CUSTOM'>('APPROVED')
+  const [stampText, setStampText] = useState<string>('APPROVED')
+  const [stampColor, setStampColor] = useState<string>('#16a34a')
+  const [stampIncludeDate, setStampIncludeDate] = useState<boolean>(true)
+
+  const [metadata, setMetadata] = useState<PdfMetadata>(EMPTY_METADATA)
+  const [stripMetadata, setStripMetadata] = useState<boolean>(false)
+  const [watermark, setWatermark] = useState<WatermarkSettings>(DEFAULT_WATERMARK)
+  const [pageNumbers, setPageNumbers] = useState<PageNumberSettings>(DEFAULT_PAGE_NUMBERS)
+  const [headerFooter, setHeaderFooter] = useState<HeaderFooterSettings>(DEFAULT_HEADER_FOOTER)
+  const [formValues, setFormValues] = useState<PdfFormValues>({})
+  const [flattenForms, setFlattenForms] = useState<boolean>(false)
+  const [isFormsPanelOpen, setIsFormsPanelOpen] = useState<boolean>(false)
+
+  const [isPageToolsOpen, setIsPageToolsOpen] = useState<boolean>(false)
+  const [pageToolsTab, setPageToolsTab] = useState<'numbers' | 'headers' | 'crop'>('numbers')
+  const [isOptimizeOpen, setIsOptimizeOpen] = useState<boolean>(false)
+  const [optimizeTab, setOptimizeTab] = useState<'compress' | 'toImages' | 'fromImages'>('compress')
+  const [exportProgress, setExportProgress] = useState<number>(0)
+  const [exportStageText, setExportStageText] = useState<string>('')
+  const [confirmDialog, setConfirmDialog] = useState<
+    null | { kind: 'closeDoc' } | { kind: 'deletePage'; pageIndex: number }
+  >(null)
+  const [sidebarDragFromIdx, setSidebarDragFromIdx] = useState<number | null>(null)
+  const [sidebarDragOverIdx, setSidebarDragOverIdx] = useState<number | null>(null)
 
   // History state (undo / redo)
   const [history, setHistory] = useState<HistoryState[]>([])
@@ -260,11 +378,26 @@ export const PDFEditor: React.FC = () => {
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true)
   const [isDragOver, setIsDragOver] = useState<boolean>(false)
 
-  // Canvas refs
+  // Canvas & container refs
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const docOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const viewportRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const startImagesInputRef = useRef<HTMLInputElement | null>(null)
   const imageFileInputRef = useRef<HTMLInputElement | null>(null)
   const renderTaskRef = useRef<number>(0)
+  const loadedPdfRef = useRef<LoadedPdfResult | null>(null)
+  useEffect(() => {
+    loadedPdfRef.current = loadedPdf
+  }, [loadedPdf])
+
+  useEffect(() => {
+    return () => {
+      if (loadedPdfRef.current) {
+        void destroyPdfDocSafely(loadedPdfRef.current.pdfDoc, loadedPdfRef.current.sourceDocs)
+      }
+    }
+  }, [])
 
   // Toast notifications helper
   const showToast = useCallback(
@@ -325,16 +458,15 @@ export const PDFEditor: React.FC = () => {
 
   // Process File Loading
   const handleLoadFile = async (file: File, password?: string) => {
-    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-      setErrorMessage('Please upload a valid PDF document (.pdf file format).')
-      return
-    }
-
     setIsLoading(true)
     setErrorMessage(null)
 
     try {
+      const previousDoc = loadedPdfRef.current
       const result = await loadPdfData(file, password)
+      if (previousDoc) {
+        void destroyPdfDocSafely(previousDoc.pdfDoc, previousDoc.sourceDocs)
+      }
       setLoadedPdf(result)
       setPages(result.pages)
       setCurrentPageIndex(0)
@@ -345,6 +477,23 @@ export const PDFEditor: React.FC = () => {
       setZoom(1.0)
       setDetectedTextItems([])
       setSecuritySettings(null)
+      setMetadata(
+        result.metadata || {
+          title: '',
+          author: '',
+          subject: '',
+          keywords: '',
+          creator: '',
+          producer: '',
+        }
+      )
+      setStripMetadata(false)
+      setWatermark(DEFAULT_WATERMARK)
+      setPageNumbers(DEFAULT_PAGE_NUMBERS)
+      setHeaderFooter(DEFAULT_HEADER_FOOTER)
+      setFormValues(result.initialFormValues || {})
+      setFlattenForms(false)
+      setIsFormsPanelOpen(Boolean(result.formFields && result.formFields.length > 0))
       setIsPasswordPromptOpen(false)
       setPendingProtectedFile(null)
       setPasswordPromptError(null)
@@ -372,9 +521,11 @@ export const PDFEditor: React.FC = () => {
         errMsg.toLowerCase().includes('invalid pdf') ||
         errMsg.toLowerCase().includes('corrupted')
       ) {
-        setErrorMessage('This file is corrupted or is not a valid PDF.')
-      } else if (import.meta.env.DEV) {
-        setErrorMessage(`Could not open PDF: ${errName ? `${errName} - ` : ''}${errMsg || 'Unknown error'}`)
+        setErrorMessage(
+          errMsg.includes('%PDF-')
+            ? errMsg
+            : 'Invalid PDF header (%PDF- signature missing) or corrupted document.'
+        )
       } else {
         setErrorMessage(
           errMsg
@@ -383,6 +534,22 @@ export const PDFEditor: React.FC = () => {
         )
       }
     } finally {
+      setIsLoading(false)
+    }
+  }
+
+  const handleStartFromImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || [])
+    e.target.value = ''
+    if (files.length === 0) return
+    setIsLoading(true)
+    setErrorMessage(null)
+    try {
+      const bytes = await imagesToPdfBytes(files, { pageSize: 'a4', marginPt: 16 })
+      const file = new File([bytes as unknown as BlobPart], 'images_document.pdf', { type: 'application/pdf' })
+      await handleLoadFile(file)
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to convert images to PDF.')
       setIsLoading(false)
     }
   }
@@ -456,7 +623,12 @@ export const PDFEditor: React.FC = () => {
       canvasRef.current,
       currentPage.isBlank,
       currentPage.width,
-      currentPage.height
+      currentPage.height,
+      {
+        crop: currentPage.crop,
+        marginPt: currentPage.marginPt,
+        targetPageSize: currentPage.targetPageSize,
+      }
     )
       .then(() => {
         if (renderTaskRef.current === currentTaskId) {
@@ -579,9 +751,10 @@ export const PDFEditor: React.FC = () => {
     })
   }
 
-  const handleDeletePage = (index: number) => {
+  const executeDeletePageConfirmed = (index: number) => {
     if (pages.length <= 1) {
-      alert('Cannot delete the only remaining page in the document.')
+      showToast('error', 'Cannot Delete Page', 'At least 1 page must remain in the document.')
+      setConfirmDialog(null)
       return
     }
     const newPages = pages.filter((_, i) => i !== index)
@@ -596,7 +769,91 @@ export const PDFEditor: React.FC = () => {
     }
 
     pushHistory(newPages, newAnns)
+    setConfirmDialog(null)
     showToast('info', 'Page Deleted', `Removed page ${index + 1}`)
+  }
+
+  const handleDeletePage = (index: number) => {
+    if (pages.length <= 1) {
+      showToast('error', 'Cannot Delete Page', 'At least 1 page must remain in the document.')
+      return
+    }
+    setConfirmDialog({ kind: 'deletePage', pageIndex: index })
+  }
+
+  const handleReorderSidebarPage = (fromIdx: number, toIdx: number) => {
+    setSidebarDragFromIdx(null)
+    setSidebarDragOverIdx(null)
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= pages.length || toIdx >= pages.length) {
+      return
+    }
+    const newPages = [...pages]
+    const [moved] = newPages.splice(fromIdx, 1)
+    newPages.splice(toIdx, 0, moved)
+
+    const mapIdx = (oldIdx: number): number => {
+      if (oldIdx === fromIdx) return toIdx
+      if (fromIdx < toIdx && oldIdx > fromIdx && oldIdx <= toIdx) return oldIdx - 1
+      if (fromIdx > toIdx && oldIdx >= toIdx && oldIdx < fromIdx) return oldIdx + 1
+      return oldIdx
+    }
+    const newAnns = annotations.map((a) => ({ ...a, pageIndex: mapIdx(a.pageIndex) }))
+    pushHistory(newPages, newAnns)
+    if (currentPageIndex === fromIdx) {
+      setCurrentPageIndex(toIdx)
+    } else {
+      setCurrentPageIndex(mapIdx(currentPageIndex))
+    }
+    showToast('info', 'Page Reordered', `Moved page ${fromIdx + 1} to position ${toIdx + 1}`)
+  }
+
+  const handleApplyPageGeometry = (
+    scope: 'current' | 'all',
+    crop?: PageCropMargins,
+    marginPt?: number,
+    targetPageSize?: { width: number; height: number; label?: string }
+  ) => {
+    const newPages = pages.map((p, idx) =>
+      scope === 'all' || idx === currentPageIndex
+        ? { ...p, crop, marginPt, targetPageSize }
+        : p
+    )
+    pushHistory(newPages, annotations)
+    showToast('success', 'Page Geometry Updated', scope === 'all' ? 'Applied to all pages' : `Applied to page ${currentPageIndex + 1}`)
+  }
+
+  const handleResetPageGeometry = (scope: 'current' | 'all') => {
+    const newPages = pages.map((p, idx) =>
+      scope === 'all' || idx === currentPageIndex
+        ? { ...p, crop: undefined, marginPt: undefined, targetPageSize: undefined }
+        : p
+    )
+    pushHistory(newPages, annotations)
+    showToast('info', 'Geometry Reset', scope === 'all' ? 'Reset all pages' : `Reset page ${currentPageIndex + 1}`)
+  }
+
+  const handleAppendImagePages = async (files: File[], pageSize: 'fit' | 'a4' | 'letter', marginPt: number) => {
+    const bytes = await imagesToPdfBytes(files, { pageSize, marginPt })
+    const pdfFile = new File([bytes as unknown as BlobPart], 'appended_images.pdf', { type: 'application/pdf' })
+    const result = await loadPdfData(pdfFile)
+    const docId = `doc-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    handleRegisterSourceDoc({
+      id: docId,
+      name: pdfFile.name,
+      pdfDoc: result.pdfDoc,
+      arrayBuffer: result.arrayBuffer,
+    })
+    const added: PDFPageItem[] = result.pages.map((p, idx) => ({
+      id: `page-img-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      originalIndex: idx,
+      rotation: 0,
+      width: p.width,
+      height: p.height,
+      sourceDocId: docId,
+    }))
+    pushHistory([...pages, ...added], annotations)
+    setCurrentPageIndex(pages.length)
+    showToast('success', 'Image Pages Added', `Appended ${added.length} page(s) to document`)
   }
 
   const handleMovePage = (index: number, direction: 'up' | 'down') => {
@@ -719,6 +976,18 @@ export const PDFEditor: React.FC = () => {
 
       // 5. Escape: Dismiss selection, revert tool, exit fullscreen, or close modals
       if (e.key === 'Escape') {
+        if (confirmDialog) {
+          setConfirmDialog(null)
+          return
+        }
+        if (isOptimizeOpen) {
+          setIsOptimizeOpen(false)
+          return
+        }
+        if (isPageToolsOpen) {
+          setIsPageToolsOpen(false)
+          return
+        }
         if (isFindReplaceOpen) {
           setIsFindReplaceOpen(false)
           setHighlightedMatchId(null)
@@ -763,7 +1032,10 @@ export const PDFEditor: React.FC = () => {
         isSignatureModalOpen ||
         isPageOrganizerOpen ||
         isSecurityModalOpen ||
-        isPasswordPromptOpen
+        isPasswordPromptOpen ||
+        isPageToolsOpen ||
+        isOptimizeOpen ||
+        Boolean(confirmDialog)
 
       if (
         (e.key === 'Delete' || e.key === 'Backspace') &&
@@ -835,6 +1107,9 @@ export const PDFEditor: React.FC = () => {
     isSignatureModalOpen,
     isPageOrganizerOpen,
     isPasswordPromptOpen,
+    isPageToolsOpen,
+    isOptimizeOpen,
+    confirmDialog,
     isFullscreen,
     toggleFullscreen,
     handleUndo,
@@ -846,6 +1121,8 @@ export const PDFEditor: React.FC = () => {
   const handleExport = async () => {
     if (!loadedPdf) return
     setIsExporting(true)
+    setExportProgress(5)
+    setExportStageText('Preparing export...')
     try {
       await exportEditedPdf(
         loadedPdf.arrayBuffer,
@@ -854,7 +1131,20 @@ export const PDFEditor: React.FC = () => {
         loadedPdf.fileName,
         loadedPdf.sourceDocs,
         true,
-        securitySettings
+        securitySettings,
+        {
+          formValues,
+          flattenForms,
+          metadata,
+          stripMetadata,
+          watermark,
+          pageNumbers,
+          headerFooter,
+          onProgress: (pct, msg) => {
+            setExportProgress(pct)
+            setExportStageText(msg)
+          },
+        }
       )
       showToast('success', 'PDF Export Complete', 'Downloaded edited document successfully')
     } catch (err) {
@@ -864,35 +1154,53 @@ export const PDFEditor: React.FC = () => {
       showToast('error', 'Export Failed', errTxt)
     } finally {
       setIsExporting(false)
+      setExportProgress(0)
+      setExportStageText('')
     }
+  }
+
+  const executeCloseDocument = () => {
+    if (loadedPdfRef.current) {
+      void destroyPdfDocSafely(loadedPdfRef.current.pdfDoc, loadedPdfRef.current.sourceDocs)
+    }
+    showToast('info', 'Document Closed', 'Workspace reset')
+    setLoadedPdf(null)
+    setPages([])
+    setAnnotations([])
+    setHistory([])
+    setRedoStack([])
+    setSelectedAnnotationId(null)
+    setDetectedTextItems([])
+    setErrorMessage(null)
+    setIsFindReplaceOpen(false)
+    setHighlightedMatchId(null)
+    setIsSignatureModalOpen(false)
+    setIsPageOrganizerOpen(false)
+    setIsPageToolsOpen(false)
+    setIsOptimizeOpen(false)
+    setIsFormsPanelOpen(false)
+    setSecuritySettings(null)
+    setIsSecurityModalOpen(false)
+    setIsPasswordPromptOpen(false)
+    setPendingProtectedFile(null)
+    setPasswordPromptError(null)
+    setConfirmDialog(null)
   }
 
   const handleResetDocument = () => {
-    if (window.confirm('Are you sure you want to close this PDF? Any unsaved edits will be lost.')) {
-      showToast('info', 'Document Closed', 'Workspace reset')
-      setLoadedPdf(null)
-      setPages([])
-      setAnnotations([])
-      setHistory([])
-      setRedoStack([])
-      setSelectedAnnotationId(null)
-      setDetectedTextItems([])
-      setErrorMessage(null)
-      setIsFindReplaceOpen(false)
-      setHighlightedMatchId(null)
-      setIsSignatureModalOpen(false)
-      setIsPageOrganizerOpen(false)
-      setSecuritySettings(null)
-      setIsSecurityModalOpen(false)
-      setIsPasswordPromptOpen(false)
-      setPendingProtectedFile(null)
-      setPasswordPromptError(null)
-    }
+    setConfirmDialog({ kind: 'closeDoc' })
   }
 
-  const handleImageFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
+
+    const check = await validateRasterImageFile(file)
+    if (!check.valid) {
+      showToast('error', 'Unsupported Image', check.error)
+      return
+    }
 
     const reader = new FileReader()
     reader.onload = (ev) => {
@@ -930,7 +1238,6 @@ export const PDFEditor: React.FC = () => {
       img.src = dataUrl
     }
     reader.readAsDataURL(file)
-    e.target.value = ''
   }
 
   const handleInsertSignature = (dataUrl: string, aspectRatio: number) => {
@@ -958,13 +1265,76 @@ export const PDFEditor: React.FC = () => {
   }
 
   const currentPage = pages[currentPageIndex]
-  const isRotatedSideways = currentPage && (currentPage.rotation % 180 !== 0)
-  const effectivePageWidth = currentPage
-    ? (isRotatedSideways ? currentPage.height : currentPage.width)
+  const isRotatedSideways = Boolean(currentPage && currentPage.rotation % 180 !== 0)
+  const rawBaseW = currentPage
+    ? isRotatedSideways
+      ? currentPage.height
+      : currentPage.width
     : 595
-  const effectivePageHeight = currentPage
-    ? (isRotatedSideways ? currentPage.width : currentPage.height)
+  const rawBaseH = currentPage
+    ? isRotatedSideways
+      ? currentPage.width
+      : currentPage.height
     : 842
+
+  const cropLeft = currentPage?.crop ? Math.max(0, Math.min(0.45, currentPage.crop.left)) : 0
+  const cropRight = currentPage?.crop ? Math.max(0, Math.min(0.45, currentPage.crop.right)) : 0
+  const cropTop = currentPage?.crop ? Math.max(0, Math.min(0.45, currentPage.crop.top)) : 0
+  const cropBottom = currentPage?.crop ? Math.max(0, Math.min(0.45, currentPage.crop.bottom)) : 0
+
+  const effectivePageWidth = currentPage?.targetPageSize
+    ? currentPage.targetPageSize.width
+    : rawBaseW * (1 - cropLeft - cropRight) + (currentPage?.marginPt || 0) * 2
+  const effectivePageHeight = currentPage?.targetPageSize
+    ? currentPage.targetPageSize.height
+    : rawBaseH * (1 - cropTop - cropBottom) + (currentPage?.marginPt || 0) * 2
+
+  const handleFitZoom = useCallback(
+    (mode: 'width' | 'page') => {
+      if (!viewportRef.current) return
+      const rect = viewportRef.current.getBoundingClientRect()
+      const nextZoom = computeFitZoom(mode, rect.width, rect.height, effectivePageWidth, effectivePageHeight)
+      setZoom(nextZoom)
+    },
+    [effectivePageWidth, effectivePageHeight]
+  )
+
+  // Live WYSIWYG overlay canvas for Watermarks, Page Numbers, and Headers/Footers
+  useEffect(() => {
+    const overlayCanvas = docOverlayCanvasRef.current
+    if (!overlayCanvas || !loadedPdf || pages.length === 0) return
+    const dpr = window.devicePixelRatio || 1
+    const logicalW = effectivePageWidth * zoom
+    const logicalH = effectivePageHeight * zoom
+    overlayCanvas.width = Math.max(1, Math.floor(logicalW * dpr))
+    overlayCanvas.height = Math.max(1, Math.floor(logicalH * dpr))
+    overlayCanvas.style.width = `${Math.floor(logicalW)}px`
+    overlayCanvas.style.height = `${Math.floor(logicalH)}px`
+    const ctx = overlayCanvas.getContext('2d')
+    if (!ctx) return
+    ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, 0, 0)
+    ctx.clearRect(0, 0, effectivePageWidth, effectivePageHeight)
+    drawDocumentOverlaysToCanvas(
+      ctx,
+      effectivePageWidth,
+      effectivePageHeight,
+      currentPageIndex,
+      pages.length,
+      watermark,
+      pageNumbers,
+      headerFooter
+    )
+  }, [
+    loadedPdf,
+    pages.length,
+    currentPageIndex,
+    effectivePageWidth,
+    effectivePageHeight,
+    zoom,
+    watermark,
+    pageNumbers,
+    headerFooter,
+  ])
 
   // 1. EMPTY / UPLOAD STATE
   if (!loadedPdf) {
@@ -985,7 +1355,10 @@ export const PDFEditor: React.FC = () => {
 
         {/* Error Alert */}
         {errorMessage && (
-          <div className="flex items-center gap-3 p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-700 dark:text-rose-400 animate-fade-in">
+          <div
+            role="alert"
+            className="flex items-center gap-3 p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-700 dark:text-rose-400 animate-fade-in"
+          >
             <AlertCircle className="h-5 w-5 flex-shrink-0 text-rose-500" />
             <div className="text-sm font-medium">{errorMessage}</div>
           </div>
@@ -1033,7 +1406,16 @@ export const PDFEditor: React.FC = () => {
             Drag and drop your PDF here, browse your device, or test immediately with our pre-built sample document.
           </p>
 
-          <div className="flex flex-col sm:flex-row items-center gap-3 w-full max-w-xs sm:max-w-none justify-center">
+          <input
+            ref={startImagesInputRef}
+            type="file"
+            multiple
+            accept=".png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif"
+            onChange={handleStartFromImages}
+            className="hidden"
+          />
+
+          <div className="flex flex-col sm:flex-row items-center gap-3 w-full max-w-xs sm:max-w-none justify-center flex-wrap">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -1042,6 +1424,16 @@ export const PDFEditor: React.FC = () => {
             >
               <Upload className="h-4 w-4" />
               <span>Browse PDF File</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => startImagesInputRef.current?.click()}
+              disabled={isLoading}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-indigo-600/10 hover:bg-indigo-600/20 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25 font-semibold text-sm transition-all cursor-pointer disabled:opacity-50"
+            >
+              <ImagePlus className="h-4 w-4" />
+              <span>Images to PDF</span>
             </button>
 
             <button
@@ -1056,7 +1448,7 @@ export const PDFEditor: React.FC = () => {
           </div>
 
           <div className="mt-6 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <span>Supports standard PDF documents (.pdf) up to 50MB</span>
+            <span>Supports standard PDF documents (.pdf) up to 100MB</span>
             <span>•</span>
             <span className="text-emerald-600 dark:text-emerald-400 font-medium">Zero Uploads</span>
           </div>
@@ -1143,6 +1535,7 @@ export const PDFEditor: React.FC = () => {
 
         {/* Toast Notification Container */}
         {toasts.length > 0 && (
+          <ModalPortal>
           <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm pointer-events-none">
             {toasts.map((toast) => (
               <div
@@ -1178,6 +1571,7 @@ export const PDFEditor: React.FC = () => {
               </div>
             ))}
           </div>
+          </ModalPortal>
         )}
       </div>
     )
@@ -1196,7 +1590,7 @@ export const PDFEditor: React.FC = () => {
       <input
         ref={imageFileInputRef}
         type="file"
-        accept="image/png,image/jpeg,image/webp,image/svg+xml,image/*"
+        accept=".png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif"
         onChange={handleImageFileInputChange}
         className="hidden"
       />
@@ -1295,6 +1689,24 @@ export const PDFEditor: React.FC = () => {
                 <ZoomIn className="h-4 w-4" />
               </button>
             </Tooltip>
+            <Tooltip content="Fit Width">
+              <button
+                type="button"
+                onClick={() => handleFitZoom('width')}
+                className="px-1.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#16203B] transition-colors border-l border-slate-200 dark:border-slate-800 cursor-pointer"
+              >
+                Fit W
+              </button>
+            </Tooltip>
+            <Tooltip content="Fit Page">
+              <button
+                type="button"
+                onClick={() => handleFitZoom('page')}
+                className="px-1.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#16203B] transition-colors border-l border-slate-200 dark:border-slate-800 cursor-pointer"
+              >
+                Fit Pg
+              </button>
+            </Tooltip>
             <Tooltip content="Reset to 100%" shortcut="Ctrl+0">
               <button
                 type="button"
@@ -1305,6 +1717,21 @@ export const PDFEditor: React.FC = () => {
               </button>
             </Tooltip>
           </div>
+
+          {/* Compress & Convert Studio */}
+          <Tooltip content="Compress PDF, PDF to Images, Images to PDF">
+            <button
+              type="button"
+              onClick={() => {
+                setOptimizeTab('compress')
+                setIsOptimizeOpen(true)
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-semibold text-xs transition-all cursor-pointer"
+            >
+              <Gauge className="h-4 w-4" />
+              <span className="hidden sm:inline">Optimize / Convert</span>
+            </button>
+          </Tooltip>
 
           {/* Fullscreen Toggle */}
           <Tooltip content={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen / Zen Mode'} shortcut="F11 / Esc">
@@ -1346,8 +1773,8 @@ export const PDFEditor: React.FC = () => {
       </div>
 
       {/* Primary Editing Toolbar */}
-      <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1020] text-xs sm:text-sm overflow-x-auto scrollbar-none">
-        <div className="flex items-center gap-1.5 flex-nowrap min-w-max">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1020] text-xs sm:text-sm">
+        <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 w-full">
           {/* Select Mode */}
           <Tooltip content="Select & Move Tool" shortcut="v">
             <button
@@ -1635,6 +2062,21 @@ export const PDFEditor: React.FC = () => {
             </button>
           </Tooltip>
 
+          <Tooltip content="Insert Rubber Stamp">
+            <button
+              type="button"
+              onClick={() => setActiveTool('stamp')}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-all cursor-pointer ${
+                activeTool === 'stamp'
+                  ? 'bg-rose-600 text-white shadow-xs'
+                  : 'text-rose-700 dark:text-rose-400 bg-rose-500/10 hover:bg-rose-500/20'
+              }`}
+            >
+              <Stamp className="h-4 w-4" />
+              <span className="hidden sm:inline font-semibold">Stamp</span>
+            </button>
+          </Tooltip>
+
           <div className="h-5 w-px bg-slate-200 dark:bg-[#11182D] mx-0.5" />
 
           {/* Document Tools */}
@@ -1649,12 +2091,53 @@ export const PDFEditor: React.FC = () => {
             </button>
           </Tooltip>
 
-          <Tooltip content="PDF Security & Permissions">
+          <Tooltip content="Interactive PDF Form Fields">
             <button
               type="button"
-              onClick={() => setIsSecurityModalOpen(true)}
+              onClick={() => setIsFormsPanelOpen((prev) => !prev)}
               className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-all cursor-pointer ${
-                securitySettings?.enabled
+                isFormsPanelOpen
+                  ? 'bg-blue-600 text-white shadow-xs'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#16203B]'
+              }`}
+            >
+              <FileCheck2 className="h-4 w-4" />
+              <span className="hidden md:inline font-medium">Forms</span>
+              {(loadedPdf.formFields?.length || 0) > 0 && (
+                <span className="text-[10px] px-1.5 py-0.2 rounded-full font-bold bg-blue-500/20">
+                  {loadedPdf.formFields?.length}
+                </span>
+              )}
+            </button>
+          </Tooltip>
+
+          <Tooltip content="Page Numbers, Headers & Crop">
+            <button
+              type="button"
+              onClick={() => {
+                setPageToolsTab('numbers')
+                setIsPageToolsOpen(true)
+              }}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-all cursor-pointer ${
+                pageNumbers.enabled || headerFooter.enabled
+                  ? 'bg-cyan-600 text-white shadow-xs'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#16203B]'
+              }`}
+            >
+              <Hash className="h-4 w-4" />
+              <span className="hidden md:inline font-medium">Utilities</span>
+            </button>
+          </Tooltip>
+
+          <Tooltip content="Security, Watermark & Metadata">
+            <button
+              type="button"
+              onClick={() => {
+                setSecurityInitialTab('security')
+                setIsSecurityModalOpen(true)
+              }}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-medium transition-all cursor-pointer ${
+                securitySettings?.enabled || watermark.enabled
                   ? 'bg-emerald-600 text-white shadow-xs'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#16203B]'
               }`}
@@ -1665,7 +2148,7 @@ export const PDFEditor: React.FC = () => {
                 <Lock className="h-4 w-4 text-slate-600 dark:text-slate-400" />
               )}
               <span className="hidden md:inline font-medium">Protect</span>
-              {securitySettings?.enabled && (
+              {(securitySettings?.enabled || watermark.enabled) && (
                 <span className="text-[10px] px-1.5 py-0.2 rounded-full font-bold bg-emerald-700 text-white">
                   ON
                 </span>
@@ -1677,7 +2160,7 @@ export const PDFEditor: React.FC = () => {
 
       {/* Tool Options Context Sub-Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 border-b border-slate-200/80 dark:border-slate-800/80 bg-slate-50/70 dark:bg-[#050814]/40 text-xs">
-        <div className="flex items-center gap-3 flex-wrap">
+        <div className="flex items-center gap-2.5 flex-wrap">
           {/* Color Palette */}
           <div className="flex items-center gap-1.5">
             <span className="text-slate-500 dark:text-slate-400 text-[11px] font-medium hidden sm:inline">Color:</span>
@@ -1713,10 +2196,35 @@ export const PDFEditor: React.FC = () => {
 
           <div className="h-4 w-px bg-slate-200 dark:bg-[#11182D]" />
 
-          {/* Font Size Selector (for text) */}
+          {/* Font Family, Size, Styles & Alignment (for text / textbox or selected text) */}
           {(activeTool === 'text' || activeTool === 'textbox') && (
-            <div className="flex items-center gap-1.5 text-xs">
-              <span className="text-slate-500 dark:text-slate-400">Size:</span>
+            <div className="flex items-center gap-1.5 flex-wrap text-xs">
+              <select
+                value={textFontFamily}
+                onChange={(e) => {
+                  const val = e.target.value
+                  setTextFontFamily(val)
+                  const isMono = /mono|courier/i.test(val)
+                  const isSer = !isMono && /serif|times/i.test(val)
+                  if (selectedAnnotationId) {
+                    const target = annotations.find((a) => a.id === selectedAnnotationId)
+                    if (target) {
+                      handleUpdateAnnotation({
+                        ...target,
+                        fontFamily: val,
+                        isMonospace: isMono,
+                        isSerif: isSer,
+                      })
+                    }
+                  }
+                }}
+                className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#11182D] text-slate-800 dark:text-slate-200 text-xs cursor-pointer"
+              >
+                <option value="Helvetica">Helvetica (Sans)</option>
+                <option value="Serif (Times)">Times Roman (Serif)</option>
+                <option value="Monospace (Courier)">Courier (Mono)</option>
+              </select>
+
               <select
                 value={fontSize}
                 onChange={(e) => {
@@ -1735,11 +2243,160 @@ export const PDFEditor: React.FC = () => {
                   </option>
                 ))}
               </select>
+
+              <button
+                type="button"
+                title="Bold"
+                onClick={() => {
+                  const next = !textIsBold
+                  setTextIsBold(next)
+                  if (selectedAnnotationId) {
+                    const target = annotations.find((a) => a.id === selectedAnnotationId)
+                    if (target) handleUpdateAnnotation({ ...target, isBold: next })
+                  }
+                }}
+                className={`p-1 rounded border cursor-pointer ${
+                  textIsBold
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white dark:bg-[#11182D] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <Bold className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Italic"
+                onClick={() => {
+                  const next = !textIsItalic
+                  setTextIsItalic(next)
+                  if (selectedAnnotationId) {
+                    const target = annotations.find((a) => a.id === selectedAnnotationId)
+                    if (target) handleUpdateAnnotation({ ...target, isItalic: next })
+                  }
+                }}
+                className={`p-1 rounded border cursor-pointer ${
+                  textIsItalic
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white dark:bg-[#11182D] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <Italic className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Underline"
+                onClick={() => {
+                  const next = !textIsUnderline
+                  setTextIsUnderline(next)
+                  if (selectedAnnotationId) {
+                    const target = annotations.find((a) => a.id === selectedAnnotationId)
+                    if (target) handleUpdateAnnotation({ ...target, isUnderline: next })
+                  }
+                }}
+                className={`p-1 rounded border cursor-pointer ${
+                  textIsUnderline
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white dark:bg-[#11182D] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <UnderlineIcon className="h-3.5 w-3.5" />
+              </button>
+
+              {(['left', 'center', 'right'] as const).map((al) => (
+                <button
+                  key={al}
+                  type="button"
+                  title={`Align ${al}`}
+                  onClick={() => {
+                    setTextAlign(al)
+                    if (selectedAnnotationId) {
+                      const target = annotations.find((a) => a.id === selectedAnnotationId)
+                      if (target) handleUpdateAnnotation({ ...target, textAlign: al })
+                    }
+                  }}
+                  className={`p-1 rounded border cursor-pointer ${
+                    textAlign === al
+                      ? 'bg-blue-600 text-white border-blue-600'
+                      : 'bg-white dark:bg-[#11182D] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {al === 'left' && <AlignLeft className="h-3.5 w-3.5" />}
+                  {al === 'center' && <AlignCenter className="h-3.5 w-3.5" />}
+                  {al === 'right' && <AlignRight className="h-3.5 w-3.5" />}
+                </button>
+              ))}
             </div>
           )}
 
+          {/* Stamp Preset Picker */}
+          {activeTool === 'stamp' && (
+            <div className="flex items-center gap-2 flex-wrap">
+              <select
+                value={stampPreset}
+                onChange={(e) => {
+                  const val = e.target.value as StampPreset | 'CUSTOM'
+                  setStampPreset(val)
+                  const found = STAMP_PRESETS.find((s) => s.id === val)
+                  if (found) {
+                    setStampText(found.label)
+                    setStampColor(found.color)
+                  }
+                }}
+                className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#11182D] text-xs cursor-pointer"
+              >
+                {STAMP_PRESETS.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+                <option value="CUSTOM">CUSTOM STAMP</option>
+              </select>
+              {stampPreset === 'CUSTOM' && (
+                <input
+                  type="text"
+                  value={stampText}
+                  onChange={(e) => setStampText(e.target.value)}
+                  placeholder="Custom label"
+                  className="w-28 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#11182D] text-xs"
+                />
+              )}
+              <label className="inline-flex items-center gap-1 cursor-pointer text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={stampIncludeDate}
+                  onChange={(e) => setStampIncludeDate(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded text-rose-600"
+                />
+                <span>Include Date</span>
+              </label>
+            </div>
+          )}
+
+          {/* Opacity Selector */}
+          {activeTool !== 'select' && activeTool !== 'editText' && (
+            <select
+              value={Math.round(toolOpacity * 100)}
+              onChange={(e) => {
+                const nextOp = Number(e.target.value) / 100
+                setToolOpacity(nextOp)
+                if (selectedAnnotationId) {
+                  const target = annotations.find((a) => a.id === selectedAnnotationId)
+                  if (target) handleUpdateAnnotation({ ...target, opacity: nextOp })
+                }
+              }}
+              className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#11182D] text-slate-800 dark:text-slate-200 text-xs cursor-pointer"
+              title="Element Opacity"
+            >
+              {[100, 75, 50, 25].map((pct) => (
+                <option key={pct} value={pct}>
+                  {pct}% Opacity
+                </option>
+              ))}
+            </select>
+          )}
+
           {/* Stroke Width Selector (for pen/shapes) */}
-          {activeTool !== 'text' && activeTool !== 'textbox' && activeTool !== 'select' && (
+          {activeTool !== 'text' && activeTool !== 'textbox' && activeTool !== 'select' && activeTool !== 'stamp' && (
             <div className="flex items-center gap-1.5 text-xs">
               <Sliders className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
               <select
@@ -1783,6 +2440,7 @@ export const PDFEditor: React.FC = () => {
           {activeTool === 'textbox' && 'Click and drag on page to place text box'}
           {activeTool === 'draw' && 'Draw freely with pen'}
           {activeTool === 'highlight' && 'Draw to highlight text or diagrams'}
+          {activeTool === 'stamp' && 'Click anywhere on page to place vector rubber stamp'}
           {(activeTool === 'rectangle' || activeTool === 'circle' || activeTool === 'line' || activeTool === 'arrow') &&
             'Click and drag on canvas to draw shape'}
         </div>
@@ -1861,17 +2519,49 @@ export const PDFEditor: React.FC = () => {
             <div className="flex-1 overflow-y-auto p-2.5 sm:p-3 space-y-2.5 scrollbar-thin">
               {pages.map((p, idx) => {
                 const isActive = idx === currentPageIndex
+                const isDragTarget = sidebarDragOverIdx === idx && sidebarDragFromIdx !== idx
                 return (
                   <div
                     key={p.id}
+                    draggable
+                    onDragStart={(e) => {
+                      setSidebarDragFromIdx(idx)
+                      e.dataTransfer.effectAllowed = 'move'
+                      e.dataTransfer.setData('text/plain', String(idx))
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault()
+                      if (sidebarDragOverIdx !== idx) setSidebarDragOverIdx(idx)
+                    }}
+                    onDragLeave={() => {
+                      if (sidebarDragOverIdx === idx) setSidebarDragOverIdx(null)
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault()
+                      const fromStr = e.dataTransfer.getData('text/plain')
+                      const from = sidebarDragFromIdx !== null ? sidebarDragFromIdx : parseInt(fromStr, 10)
+                      if (!Number.isNaN(from)) {
+                        handleReorderSidebarPage(from, idx)
+                      } else {
+                        setSidebarDragFromIdx(null)
+                        setSidebarDragOverIdx(null)
+                      }
+                    }}
+                    onDragEnd={() => {
+                      setSidebarDragFromIdx(null)
+                      setSidebarDragOverIdx(null)
+                    }}
                     onClick={() => setCurrentPageIndex(idx)}
                     className={`group relative p-2 rounded-xl border transition-all cursor-pointer ${
-                      isActive
+                      isDragTarget
+                        ? 'border-cyan-500 ring-2 ring-cyan-500/40 scale-[1.01]'
+                        : isActive
                         ? 'border-blue-500 bg-blue-50/80 dark:border-blue-500 dark:bg-blue-950/40 shadow-xs ring-1 ring-blue-500/30'
                         : 'border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-[#0B1020]/60 hover:border-slate-300 dark:hover:border-slate-700 hover:bg-white dark:hover:bg-slate-900'
                     }`}
                   >
-                    <div className="flex items-start gap-2.5">
+                    <div className="flex items-start gap-2">
+                      <GripVertical className="h-3.5 w-3.5 mt-1 text-slate-300 dark:text-slate-600 cursor-grab flex-shrink-0" />
                       {/* Real PDF Canvas Miniature Thumbnail */}
                       <SidebarThumbnail
                         page={p}
@@ -1998,7 +2688,10 @@ export const PDFEditor: React.FC = () => {
         )}
 
         {/* Center Viewport */}
-        <div className="flex-1 flex flex-col items-center justify-center p-4 sm:p-8 overflow-auto min-h-[500px]">
+        <div
+          ref={viewportRef}
+          className="flex-1 flex flex-col items-center justify-center p-4 sm:p-8 overflow-auto min-h-[500px]"
+        >
           {/* Canvas Wrapper with Box Shadow */}
           <div
             className="relative shadow-2xl rounded-sm transition-all"
@@ -2017,6 +2710,37 @@ export const PDFEditor: React.FC = () => {
               }}
             />
 
+            {/* Live WYSIWYG Document Overlay Canvas (Watermark / Headers / Footers / Page Numbers) */}
+            <canvas
+              ref={docOverlayCanvasRef}
+              className="absolute top-0 left-0 pointer-events-none z-10"
+              style={{
+                width: effectivePageWidth * zoom,
+                height: effectivePageHeight * zoom,
+              }}
+            />
+
+            {/* Interactive AcroForm Overlay */}
+            {loadedPdf.formFields && loadedPdf.formFields.length > 0 && (
+              <FormsOverlay
+                originalPageIndex={currentPage?.originalIndex ?? -1}
+                isBlank={currentPage?.isBlank}
+                sourceDocId={currentPage?.sourceDocId}
+                rotation={currentPage?.rotation ?? 0}
+                scale={zoom}
+                basePageWidth={rawBaseW}
+                basePageHeight={rawBaseH}
+                crop={currentPage?.crop}
+                marginPt={currentPage?.marginPt}
+                targetPageSize={currentPage?.targetPageSize}
+                formFields={loadedPdf.formFields}
+                formValues={formValues}
+                onChangeValue={(name, val) =>
+                  setFormValues((prev) => ({ ...prev, [name]: val }))
+                }
+              />
+            )}
+
             {/* Interactive Annotation Overlay */}
             <AnnotationLayer
               pageIndex={currentPageIndex}
@@ -2031,20 +2755,53 @@ export const PDFEditor: React.FC = () => {
               selectedAnnotationId={selectedAnnotationId}
               detectedTextItems={detectedTextItems}
               highlightedMatchId={highlightedMatchId}
+              textDefaults={{
+                fontFamily: textFontFamily,
+                textAlign,
+                isBold: textIsBold,
+                isItalic: textIsItalic,
+                isUnderline: textIsUnderline,
+                opacity: toolOpacity,
+              }}
+              stampDefaults={{
+                preset: stampPreset,
+                text: stampText,
+                color: stampColor,
+                includeDate: stampIncludeDate,
+              }}
               onSelectAnnotation={setSelectedAnnotationId}
               onAddAnnotation={handleAddAnnotation}
               onUpdateAnnotation={handleUpdateAnnotation}
               onDeleteAnnotation={handleDeleteAnnotation}
+              onNotifyError={(msg) => showToast('error', 'Image Validation Error', msg)}
             />
 
             {/* Rendering Spinner Overlay */}
             {isRendering && (
-              <div className="absolute inset-0 bg-white/40 dark:bg-[#0B1020]/40 backdrop-blur-[1px] flex items-center justify-center pointer-events-none">
+              <div className="absolute inset-0 bg-white/40 dark:bg-[#0B1020]/40 backdrop-blur-[1px] flex items-center justify-center pointer-events-none z-30">
                 <Loader2 className="h-8 w-8 text-blue-600 animate-spin" />
               </div>
             )}
           </div>
         </div>
+
+        {/* Collapsible Right Forms Inspector */}
+        <FormsPanel
+          isOpen={isFormsPanelOpen}
+          onClose={() => setIsFormsPanelOpen(false)}
+          documentInfo={loadedPdf.documentInfo}
+          formFields={loadedPdf.formFields || []}
+          formValues={formValues}
+          flattenForms={flattenForms}
+          onToggleFlatten={setFlattenForms}
+          onChangeValue={(name, val) => setFormValues((prev) => ({ ...prev, [name]: val }))}
+          onNavigateToOriginalPage={(origIdx) => {
+            const targetIdx = pages.findIndex(
+              (p) => !p.isBlank && (p.sourceDocId || 'primary') === 'primary' && p.originalIndex === origIdx
+            )
+            if (targetIdx >= 0) setCurrentPageIndex(targetIdx)
+          }}
+        />
       </div>
 
       {/* Bottom Page Navigation Bar */}
@@ -2095,6 +2852,7 @@ export const PDFEditor: React.FC = () => {
           onNavigateToPage={(pageIdx) => setCurrentPageIndex(pageIdx)}
           detectedTextItems={detectedTextItems}
           pdfDoc={loadedPdf.pdfDoc}
+          sourceDocs={loadedPdf.sourceDocs}
           annotations={annotations}
           onAddAnnotation={handleAddAnnotation}
           onBatchAddAnnotations={handleBatchAddAnnotations}
@@ -2128,14 +2886,106 @@ export const PDFEditor: React.FC = () => {
         />
       )}
 
-      {/* PDF Security Modal */}
+      {/* PDF Security, Watermark & Metadata Modal */}
       {isSecurityModalOpen && (
         <SecurityModal
           isOpen={isSecurityModalOpen}
+          initialTab={securityInitialTab}
           onClose={() => setIsSecurityModalOpen(false)}
           currentSettings={securitySettings}
           onSaveSettings={(settings) => setSecuritySettings(settings)}
+          documentInfo={loadedPdf.documentInfo}
+          currentPageCount={pages.length}
+          watermarkSettings={watermark}
+          onSaveWatermark={(nextWm) => setWatermark(nextWm)}
+          metadata={metadata}
+          stripMetadata={stripMetadata}
+          onSaveMetadata={(nextMeta, nextStrip) => {
+            setMetadata(nextMeta)
+            setStripMetadata(nextStrip)
+          }}
         />
+      )}
+
+      {/* PDF Utilities Modal (Page Numbers, Headers/Footers, Crop & Margins) */}
+      {isPageToolsOpen && (
+        <PageToolsModal
+          isOpen={isPageToolsOpen}
+          initialTab={pageToolsTab}
+          onClose={() => setIsPageToolsOpen(false)}
+          currentPageIndex={currentPageIndex}
+          pages={pages}
+          pageNumbers={pageNumbers}
+          onSavePageNumbers={setPageNumbers}
+          headerFooter={headerFooter}
+          onSaveHeaderFooter={setHeaderFooter}
+          onApplyPageGeometry={handleApplyPageGeometry}
+          onResetPageGeometry={handleResetPageGeometry}
+        />
+      )}
+
+      {/* Optimize / Compress / Convert Studio Modal */}
+      {isOptimizeOpen && (
+        <OptimizeExportModal
+          isOpen={isOptimizeOpen}
+          initialTab={optimizeTab}
+          onClose={() => setIsOptimizeOpen(false)}
+          loadedPdf={loadedPdf}
+          pages={pages}
+          annotations={annotations}
+          currentPageIndex={currentPageIndex}
+          formValues={formValues}
+          flattenForms={flattenForms}
+          metadata={metadata}
+          stripMetadata={stripMetadata}
+          watermark={watermark}
+          pageNumbers={pageNumbers}
+          headerFooter={headerFooter}
+          onAppendImagePages={handleAppendImagePages}
+          onNotify={(type, msg, sub) => showToast(type, msg, sub)}
+        />
+      )}
+
+      {/* Destructive Action Confirmation Modal */}
+      {confirmDialog && (
+        <ModalPortal>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs animate-in fade-in">
+          <div className="w-full max-w-sm p-5 rounded-2xl bg-white dark:bg-[#0B1020] border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4">
+            <div className="flex items-center gap-2.5 text-rose-600 dark:text-rose-400 font-bold text-sm">
+              <AlertCircle className="h-5 w-5" />
+              <span>
+                {confirmDialog.kind === 'closeDoc'
+                  ? 'Close Document & Clear Workspace?'
+                  : `Delete Page ${confirmDialog.pageIndex + 1}?`}
+              </span>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              {confirmDialog.kind === 'closeDoc'
+                ? 'Any unexported annotations, filled form entries, or page edits in local memory will be discarded.'
+                : 'This removes the selected page and its annotations from your workspace (reversible via Undo Ctrl+Z).'}
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#16203B] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (confirmDialog.kind === 'closeDoc') executeCloseDocument()
+                  else executeDeletePageConfirmed(confirmDialog.pageIndex)
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-sm cursor-pointer"
+              >
+                {confirmDialog.kind === 'closeDoc' ? 'Close PDF' : 'Delete Page'}
+              </button>
+            </div>
+          </div>
+        </div>
+        </ModalPortal>
       )}
 
       {/* Password Prompt Modal for Protected PDFs */}
@@ -2156,23 +3006,34 @@ export const PDFEditor: React.FC = () => {
 
       {/* Exporting Loading Overlay */}
       {isExporting && (
+        <ModalPortal>
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex flex-col items-center justify-center p-4 animate-in fade-in duration-200">
-          <div className="bg-white dark:bg-[#0B1020] border border-slate-200 dark:border-slate-800 p-6 rounded-2xl shadow-2xl flex flex-col items-center gap-3 max-w-sm text-center">
+          <div className="bg-white dark:bg-[#0B1020] border border-slate-200 dark:border-slate-800 p-6 rounded-2xl shadow-2xl flex flex-col items-center gap-3 w-full max-w-sm text-center">
             <div className="h-12 w-12 rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center justify-center">
               <Loader2 className="h-6 w-6 animate-spin" />
             </div>
-            <div>
-              <h4 className="text-base font-bold text-slate-900 dark:text-white">Exporting Document</h4>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Preserving vector fonts, high-definition annotations and layout...
+            <div className="w-full space-y-2">
+              <h4 className="text-base font-bold text-slate-900 dark:text-white">
+                Exporting Document ({exportProgress}%)
+              </h4>
+              <div className="h-1.5 w-full bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-blue-600 transition-all duration-200"
+                  style={{ width: `${Math.max(8, exportProgress)}%` }}
+                />
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {exportStageText || 'Preserving vector fonts, high-definition annotations and layout...'}
               </p>
             </div>
           </div>
         </div>
+        </ModalPortal>
       )}
 
       {/* Floating Toast Notifications */}
       {toasts.length > 0 && (
+        <ModalPortal>
         <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-xs pointer-events-none">
           {toasts.map((toast) => (
             <div
@@ -2206,6 +3067,7 @@ export const PDFEditor: React.FC = () => {
             </div>
           ))}
         </div>
+        </ModalPortal>
       )}
     </div>
   )

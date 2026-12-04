@@ -1,6 +1,7 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react'
 import { Crop, X, Check, RotateCcw, Maximize2 } from 'lucide-react'
 import type { ImageCropData } from './types'
+import { ModalPortal } from './ModalPortal'
 
 interface ImageCropModalProps {
   isOpen: boolean
@@ -213,6 +214,7 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
   const croppedPxH = Math.round(crop.height * naturalSize.height)
 
   return (
+    <ModalPortal>
     <div
       role="dialog"
       aria-modal="true"
@@ -392,5 +394,6 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
         </div>
       </div>
     </div>
+    </ModalPortal>
   )
 }

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import { Lock, Eye, EyeOff, X, Loader2, AlertCircle } from 'lucide-react'
+import { ModalPortal } from './ModalPortal'
 
 interface PasswordPromptModalProps {
   isOpen: boolean
@@ -44,6 +45,7 @@ export const PasswordPromptModal: React.FC<PasswordPromptModalProps> = ({
   }
 
   return (
+    <ModalPortal>
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
       <div className="relative w-full max-w-md bg-white dark:bg-[#0B1020] rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 flex flex-col space-y-4">
         {/* Header */}
@@ -126,5 +128,6 @@ export const PasswordPromptModal: React.FC<PasswordPromptModalProps> = ({
         </form>
       </div>
     </div>
+    </ModalPortal>
   )
 }

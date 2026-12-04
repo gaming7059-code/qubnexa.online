@@ -9,9 +9,10 @@ import {
   WholeWord,
   CheckCircle2,
 } from 'lucide-react'
-import type { PDFPageItem, Annotation, DetectedTextItem } from './types'
+import type { PDFPageItem, Annotation, DetectedTextItem, SourcePdfDocument } from './types'
 import { extractPageTextItems } from './pdfEngine'
 import type * as pdfjsLib from 'pdfjs-dist'
+import { ModalPortal } from './ModalPortal'
 
 export interface FindMatch {
   pageIndex: number
@@ -26,6 +27,7 @@ interface FindAndReplaceModalProps {
   onNavigateToPage: (pageIndex: number) => void
   detectedTextItems: DetectedTextItem[]
   pdfDoc: pdfjsLib.PDFDocumentProxy | null
+  sourceDocs?: Record<string, SourcePdfDocument>
   annotations?: Annotation[]
   onAddAnnotation: (ann: Annotation) => void
   onBatchAddAnnotations: (anns: Annotation[]) => void
@@ -48,6 +50,7 @@ export const FindAndReplaceModal: React.FC<FindAndReplaceModalProps> = ({
   onNavigateToPage,
   detectedTextItems,
   pdfDoc,
+  sourceDocs,
   onAddAnnotation,
   onBatchAddAnnotations,
   onHighlightMatch,
@@ -93,8 +96,13 @@ export const FindAndReplaceModal: React.FC<FindAndReplaceModalProps> = ({
       for (let i = 0; i < pages.length; i++) {
         if (isCancelled) break
         const page = pages[i]
+        if (page.isBlank || page.originalIndex < 0) {
+          newMap.set(i, [])
+          continue
+        }
+        const docToUse = (page.sourceDocId && sourceDocs?.[page.sourceDocId]?.pdfDoc) || pdfDoc
         try {
-          const items = await extractPageTextItems(pdfDoc, page.originalIndex, page.rotation, null)
+          const items = await extractPageTextItems(docToUse, page.originalIndex, page.rotation, null)
           newMap.set(i, items)
         } catch (err) {
           console.error(`Failed to extract text for page ${i}:`, err)
@@ -110,17 +118,17 @@ export const FindAndReplaceModal: React.FC<FindAndReplaceModalProps> = ({
     return () => {
       isCancelled = true
     }
-  }, [isOpen, scope, pdfDoc, pages])
+  }, [isOpen, scope, pdfDoc, sourceDocs, pages])
 
   // Compute all matches in current scope
   const matches: FindMatch[] = useMemo(() => {
     const trimmed = findText.trim()
     if (!trimmed) return []
 
-    // Build regex
+    // Build stateless regex (no 'g' flag so .test() never skips alternating matches)
     const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const pattern = wholeWord ? `\\b${escaped}\\b` : escaped
-    const flags = matchCase ? 'g' : 'gi'
+    const flags = matchCase ? '' : 'i'
 
     let regex: RegExp
     try {
@@ -335,6 +343,7 @@ export const FindAndReplaceModal: React.FC<FindAndReplaceModalProps> = ({
   if (!isOpen) return null
 
   return (
+    <ModalPortal>
     <div className="fixed top-20 right-6 z-50 w-84 sm:w-96 bg-white dark:bg-[#0B1020] rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 p-4 text-xs animate-in fade-in zoom-in-95 duration-150 backdrop-blur-md">
       {/* Header with Mode Tabs */}
       <div className="flex items-center justify-between pb-2 mb-2.5 border-b border-slate-100 dark:border-slate-800">
@@ -584,5 +593,6 @@ export const FindAndReplaceModal: React.FC<FindAndReplaceModalProps> = ({
         )}
       </div>
     </div>
+    </ModalPortal>
   )
 }
