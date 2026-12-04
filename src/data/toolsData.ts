@@ -576,7 +576,7 @@ export const ALL_TOOLS: Tool[] = [
     name: 'Fancy Font Generator',
     slug: 'fancy-font-generator',
     route: '/tools/fancy-font-generator',
-    description: 'Generate 35+ aesthetic, stylish, and cool Unicode fancy fonts for Instagram bio, TikTok, Twitter/X, Discord, and WhatsApp with instant 1-click copy.',
+    description: 'Universal Unicode Text Styling Studio with 55+ copyable styles, symbol decorators, multilingual script preservation, custom presets, favorites, and social character limit checks.',
     primaryCategory: 'text-writing',
     secondaryCategories: ['utilities'],
     icon: 'Sparkles',
@@ -584,7 +584,7 @@ export const ALL_TOOLS: Tool[] = [
     createdAt: '2026-11-13',
     isPopular: true,
     isNew: true,
-    badge: '35+ Styles',
+    badge: '55+ Unicode Styles',
     tags: [
       'fancy font generator',
       'fancy text generator',

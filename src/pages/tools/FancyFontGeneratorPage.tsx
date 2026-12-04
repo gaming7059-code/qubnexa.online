@@ -2,17 +2,19 @@ import React from 'react'
 import { ToolPageLayout } from '../../components/layout/ToolPageLayout'
 import { FancyFontGenerator } from '../../tools/FancyFontGenerator/FancyFontGenerator'
 import { ALL_TOOLS } from '../../data/toolsData'
+import { FANCY_FONT_STYLES } from '../../utils/fancyFont'
 import type { Tool } from '../../types/tools'
 
 export const FancyFontGeneratorPage: React.FC = () => {
+  const styleCount = FANCY_FONT_STYLES.length
   const tool: Tool = ALL_TOOLS.find((t) => t.slug === 'fancy-font-generator') || {
     id: 'fancy-font-generator',
-    name: 'Fancy Font Generator',
+    name: 'Fancy Font Generator — Universal Text Styling Studio',
     slug: 'fancy-font-generator',
     route: '/tools/fancy-font-generator',
     path: '/tools/fancy-font-generator',
     description:
-      'Generate 35+ aesthetic, stylish, and cool Unicode fancy fonts for Instagram bio, TikTok, Twitter/X, Discord, and WhatsApp with instant 1-click copy.',
+      'Universal Unicode Text Styling Studio with 55+ copyable styles, symbol decorators, multilingual script preservation, custom presets, favorites, and social character limit checks.',
     primaryCategory: 'text-writing',
     secondaryCategories: ['utilities'],
     categoryId: 'text-writing',
@@ -24,7 +26,7 @@ export const FancyFontGeneratorPage: React.FC = () => {
     createdAt: '2026-11-13',
     isPopular: true,
     isNew: true,
-    badge: '35+ Styles',
+    badge: '55+ Unicode Styles',
     tags: [
       'fancy font generator',
       'fancy text generator',
@@ -35,6 +37,7 @@ export const FancyFontGeneratorPage: React.FC = () => {
       'discord font generator',
       'cursive text generator',
       'gothic font generator',
+      'unicode text studio',
     ],
     keywords: [
       'fancy font generator',
@@ -46,15 +49,16 @@ export const FancyFontGeneratorPage: React.FC = () => {
       'discord font generator',
       'cursive text generator',
       'gothic font generator',
+      'unicode text studio',
     ],
   }
 
   const howToUseSteps = [
-    'Input or Paste Text: Type or paste your text into the input field above, or click "Try Sample" to load creative example text with character and word counters.',
-    'Filter by Style or Search: Browse 35+ live Unicode typography cards across 5 categories (Modern & Clean, Classic & Gothic, Enclosed & Bubble, Sub & Super, and Decorative & Effects), or use the instant search box.',
-    'Check Character Support: Review real-time diagnostic notes to ensure all your characters, spaces, and numbers have valid Unicode equivalents in the selected style.',
-    'Copy Single Style or All: Click "Copy" on any card to copy that specific styled text to your clipboard, or click "Copy All 35+ Styles" to copy every font variation at once.',
-    'Paste to Social Platforms: Paste your copied Unicode text directly into your Instagram bio, TikTok profile, Discord username/channel, Twitter/X post, or WhatsApp chat.',
+    'Input or Paste Multilingual Text: Type English, Bengali, Arabic, Devanagari, Cyrillic, Greek, Hebrew, CJK, Thai, or emojis above, or click a sample pill to preview live grapheme, word, and UTF-16 byte metrics.',
+    'Browse 6 Categories, Favorites, or Recents: Filter across Classic, Decorative, Text Effects, Social Media, Symbol Decoration, and International styles, search by keyword, or click "Random Style".',
+    'Customize & Save Presets: Open "Custom Composer" to combine any base Unicode transform with Hearts, Stars, Crowns, Brackets, or Borders, add custom prefixes/suffixes, and save reusable local presets.',
+    'Verify Platform Limits & Compatibility: Check real-time Instagram, TikTok, Discord, WhatsApp, and X character budgets (accounting for Plane-1 UTF-16 code units) and inspect native script compatibility badges.',
+    'One-Click Copy: Copy any individual card, your custom composed text, or all filtered styles locally in your browser without uploading data.',
   ]
 
   const formulas = [
@@ -77,10 +81,10 @@ export const FancyFontGeneratorPage: React.FC = () => {
         'Appends non-spacing combining diacritics directly to individual glyphs, rendering authentic strikethrough, underline, and decorative line styles.',
     },
     {
-      title: 'Surrogate Pair & Emoji Protection',
-      formula: 'Array.from(text) → Preserved 32-bit Surrogates (✨, 🚀, 🔥)',
+      title: 'Grapheme Cluster & Emoji Segmentation',
+      formula: 'Intl.Segmenter(..., { granularity: "grapheme" }) → Intact Clusters',
       explanation:
-        'Iterates over text using full code-point boundaries to prevent splitting 32-bit surrogate pairs, keeping emojis, punctuation, and non-Latin symbols intact.',
+        'Segments input by extended grapheme clusters (with code-point fallback) so combining accents, ZWJ family emojis, and Bengali/Devanagari/CJK glyphs never split or corrupt.',
     },
   ]
 
@@ -117,9 +121,9 @@ export const FancyFontGeneratorPage: React.FC = () => {
         'Yes. Virtually all modern social platforms—including Instagram (bios, captions, reels), TikTok (profiles, comments), Twitter/X (tweets, display names), Discord (chat, channel names, nicknames), and WhatsApp (messages, status updates)—support Unicode characters. However, display names and bios offer full support, while account login handles (@username) often require standard alphanumeric characters.',
     },
     {
-      question: 'What are the 5 style categories available in this generator?',
+      question: 'What are the style categories available in this Universal Text Styling Studio?',
       answer:
-        'The tool organizes 35 distinct Unicode styles into five categories: "Modern & Clean" (Bold, Italic, Monospace, Small Caps, Fullwidth), "Classic & Gothic" (Cursive, Bold Script, Fraktur, Double Struck), "Enclosed & Bubble" (Circled, Dark Inverted Bubble, Squared, Parenthesized), "Sub & Super" (Superscript, Subscript, Upside Down, Reversed), and "Decorative & Effects" (Strikethrough, Underline, Slash, Wavy Tilde, Sparkle Stars, Wings, Hearts, Spaced).',
+        `The studio organizes ${styleCount} Unicode styles across six categories: Classic (Bold, Italic, Sans Serif, Serif Editorial, Monospace, Small Caps, Script, Fraktur, Double-Struck), Decorative (Gothic, Blackletter, Old English, Bubble, Negative Circled, Square, Parenthesized, Fullwidth, Upside Down, Mirror Text), Text Effects (Underline, Double Underline, Strikethrough, Slash, Overline, Dotted Text, Superscript, Subscript, Tiny Text, Zalgo/Glitch), Social Media (Instagram Bio, Facebook Names, TikTok Usernames, WhatsApp Stylish Text, Discord Profiles, Gaming Names, Clan Tags, Decorative Nicknames), Symbol Decoration (Hearts, Stars, Arrows, Flowers, Crowns, Brackets, Lines, Borders), and International (multilingual-safe frames for Bengali, Arabic, Devanagari, CJK, Cyrillic, Greek, Hebrew, and Thai).`,
     },
     {
       question: 'Why do some styles leave certain letters or numbers unchanged?',
@@ -127,14 +131,14 @@ export const FancyFontGeneratorPage: React.FC = () => {
         'The Unicode Consortium has standardized complete mathematical alphabets for styles like Bold, Script, and Fraktur, but certain historical or linguistic subsets (such as Small Caps or Subscript) lack direct Unicode symbols for specific letters (like "q" or "x"). When an authentic Unicode character does not exist, the generator preserves the original character rather than introducing broken characters or unsupported placeholders.',
     },
     {
-      question: 'How does the tool handle emojis, symbols, and non-English characters?',
+      question: 'How does the studio handle Bengali, Arabic, Devanagari, CJK, emojis, and combining marks?',
       answer:
-        'The engine uses code-point iteration (via Array.from) to respect 32-bit surrogate pairs. This ensures that emojis (such as ✨, 🚀, 🔥), punctuation, and non-Latin alphabets pass through safely without being corrupted or broken into surrogate halves.',
+        'It uses grapheme-cluster segmentation (Intl.Segmenter with safe fallback) and skips mathematical Latin substitutions on non-Latin characters. Bengali, Arabic, Hindi, Cyrillic, Greek, Hebrew, Japanese, Korean, Chinese, Thai, accented letters, and ZWJ emojis remain uncorrupted and can be framed safely with International and Symbol Decoration presets.',
     },
     {
-      question: 'Can I copy all 35+ generated font variations at once?',
+      question: 'Can I copy all filtered styles at once or build custom presets?',
       answer:
-        'Yes. Each individual font card features a 1-click "Copy" button for copying a specific style, and the tool also includes a "Copy All 35+ Styles" button that formats and copies every converted variation to your clipboard in a single click.',
+        'Yes. Every card supports 1-click Copy and Favorite saving, "Copy All" copies all currently filtered styles at once, and the built-in Custom Composer lets you pair any base transform with symbol frames and custom prefixes/suffixes and save presets locally in your browser.',
     },
     {
       question: 'Is it safe to use fancy Unicode fonts in account usernames and passwords?',
@@ -168,8 +172,8 @@ export const FancyFontGeneratorPage: React.FC = () => {
   return (
     <ToolPageLayout
       tool={tool}
-      seoTitle="Fancy Font Generator — 35+ Cool Aesthetic Fonts | QUBNEXA"
-      seoDescription="Generate 35+ aesthetic Unicode fancy fonts for Instagram, TikTok, Discord, and WhatsApp. Copy and paste stylish cursive, gothic, and bubble text on QUBNEXA."
+      seoTitle={`Fancy Font Generator & Text Studio — ${styleCount} Unicode Styles | QUBNEXA`}
+      seoDescription={`Generate ${styleCount} Unicode text styles across Classic, Decorative, Effects, Social Media, Symbol Decoration, and International modes with custom presets and platform limit checks.`}
       keywords="fancy font generator, aesthetic text generator, cool fonts copy paste, instagram fonts, cursive font generator, small caps generator, bubble text, fraktur font, discord text styles"
       howToUseSteps={howToUseSteps}
       formulas={formulas}
