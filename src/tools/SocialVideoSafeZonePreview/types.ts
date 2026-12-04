@@ -30,6 +30,20 @@ export type OverlayMode = 'both' | 'safe-zone' | 'ui-only' | 'text-placement' | 
 
 export type VideoFitMode = 'cover' | 'contain'
 
+export type MediaType = 'image' | 'video'
+
+export type StageBackgroundMode = 'dark' | 'black' | 'white' | 'checkerboard' | 'custom'
+
+export type ExportFileFormat = 'png' | 'jpg'
+
+export type ExportMode = 'template' | 'clean-media' | 'proof'
+
+export interface MediaTransform {
+  scale: number // 0.25 to 3.0
+  offsetX: number // -100 to 100 (% of canvas width)
+  offsetY: number // -100 to 100 (% of canvas height)
+}
+
 export type ZoneSeverity = 'danger' | 'caution' | 'info'
 
 export type ObstructionAnchor =

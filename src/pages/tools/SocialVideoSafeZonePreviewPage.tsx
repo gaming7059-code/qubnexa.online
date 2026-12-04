@@ -40,11 +40,11 @@ export const SocialVideoSafeZonePreviewPage: React.FC = () => {
   const howToUseSteps = [
     'Select Category & Social Platform: Choose from 15+ networks organized into Short-Form Video (TikTok, Reels, Shorts), Social Feeds (Facebook, X, LinkedIn, Pinterest, Threads), Professional & Messaging (WhatsApp, Telegram, Reddit), Live & Community (Twitch, Discord, Kick), or Custom Platform Builder.',
     'Choose Content Format & Aspect Ratio: Pick from 30+ platform-specific presets including 9:16 vertical video, 16:9 widescreen, 4:5 portrait feed, 1:1 square, and banner formats with accurate native dimensions.',
-    'Upload Video or Test Sample Stage: Click "Upload Video" or drag and drop an MP4, WebM, or MOV file (up to 500 MB). The video is parsed 100% locally in your browser memory. You can also explore the sample stage without uploading any file.',
+    'Upload Image or Video (or Preview Sample Stage): Click "Upload Image / Video" or drag and drop a JPG, PNG, WebP, GIF image (up to 50 MB) or MP4, WebM, MOV video (up to 200 MB). Media stays 100% local in your browser memory.',
     'Select Overlay View Mode: Switch between "Both" (safe zone borders + simulated UI buttons), "Safe Zone Boundaries Only", "Platform UI Simulation Only", "Text Placement Guides", or "Clean Video".',
     'Toggle Composition Guides: Enable the Rule of Thirds grid for balanced focal points, Center Crosshair for horizon and subject alignment, margin dimension lines, and obstruction zone labels.',
     'Fine-Tune Margins & Obstructions: Adjust top, bottom, left, and right safe margins using live percentage sliders, modify the caution buffer (0% to 10%), or add custom draggable/editable obstruction blocks.',
-    'Export Production Templates: Click "Download Safe Zone (PNG)" with either transparent overlay or dark background to generate high-resolution PNG guides ready for CapCut, Adobe Premiere Pro, DaVinci Resolve, Final Cut Pro, or Canva.',
+    'Export Production Templates & Framed Media: Open the Export tab to download transparent/dark Safe-Zone Template PNGs, clean framed PNG/JPG media, or media proofs with overlays at exact native dimensions.',
   ]
 
   const formulas: FormulaItem[] = [
