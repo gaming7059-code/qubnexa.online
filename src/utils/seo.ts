@@ -83,6 +83,11 @@ export function setMetaTag(selector: string, attribute: string, value: string, c
   element.setAttribute(attribute, value)
 }
 
+export function removeCanonicalUrl() {
+  const existingLinks = document.querySelectorAll('link[rel="canonical"]')
+  existingLinks.forEach((link) => link.remove())
+}
+
 export function setCanonicalUrl(url: string) {
   const existingLinks = document.querySelectorAll('link[rel="canonical"]')
   if (existingLinks.length > 0) {
@@ -141,7 +146,7 @@ export function injectStructuredData(schema?: Record<string, unknown> | Array<Re
 export function usePageSEO({
   title,
   description,
-  canonicalPath = '/',
+  canonicalPath,
   noindex = false,
   nofollow = noindex,
   ogType = 'website',
@@ -149,12 +154,14 @@ export function usePageSEO({
   keywords,
   ogImage = '/branding/qubnexa-logo.png',
 }: PageSEOMetadata) {
+  const effectiveCanonicalPath = canonicalPath ?? (noindex ? undefined : '/')
+
   // During SSR / build-time prerendering, capture metadata synchronously
   if (typeof window === 'undefined') {
     setSsrMetadata({
       title,
       description,
-      canonicalPath,
+      canonicalPath: effectiveCanonicalPath,
       noindex,
       nofollow,
       ogType,
@@ -179,14 +186,18 @@ export function usePageSEO({
     // 4. Robots
     setRobots(noindex, nofollow)
 
-    // 5. Canonical URL
-    const fullCanonicalUrl = getFullUrl(canonicalPath)
-    setCanonicalUrl(fullCanonicalUrl)
+    // 5. Canonical URL & Open Graph URL (omit canonical pointing to '/' on noindex error pages)
+    if (effectiveCanonicalPath) {
+      const fullCanonicalUrl = getFullUrl(effectiveCanonicalPath)
+      setCanonicalUrl(fullCanonicalUrl)
+      setMetaTag('meta[property="og:url"]', 'content', fullCanonicalUrl, { property: 'og:url' })
+    } else {
+      removeCanonicalUrl()
+    }
 
     // 6. Open Graph
     setMetaTag('meta[property="og:title"]', 'content', title, { property: 'og:title' })
     setMetaTag('meta[property="og:description"]', 'content', description, { property: 'og:description' })
-    setMetaTag('meta[property="og:url"]', 'content', fullCanonicalUrl, { property: 'og:url' })
     setMetaTag('meta[property="og:type"]', 'content', ogType, { property: 'og:type' })
     setMetaTag('meta[property="og:site_name"]', 'content', 'QUBNEXA', { property: 'og:site_name' })
     if (ogImage) {
@@ -214,7 +225,7 @@ export function usePageSEO({
       const script = document.getElementById('structured-data')
       if (script) script.remove()
     }
-  }, [title, description, canonicalPath, noindex, nofollow, ogType, schema, keywords, ogImage])
+  }, [title, description, effectiveCanonicalPath, noindex, nofollow, ogType, schema, keywords, ogImage])
 }
 
 /**

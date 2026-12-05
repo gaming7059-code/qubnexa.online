@@ -242,14 +242,17 @@ export const TermsPage: React.FC = () => {
               14. Governing Law &amp; Jurisdiction Notice
             </h2>
             <p>
-              These Terms &amp; Conditions are provided without specifying an assumed corporate entity
-              or court jurisdiction. Where local mandatory consumer laws apply, those statutory rights
-              remain unaffected.{' '}
-              <strong>
-                Owner confirmation note: the platform owner should confirm and specify the exact
-                operating entity name and governing country/state jurisdiction prior to commercial or
-                formal legal reliance.
-              </strong>
+              These Terms &amp; Conditions govern access to the QUBNEXA online tools platform without
+              naming a registered corporate entity or exclusive court jurisdiction. Statutory and
+              mandatory consumer protection laws applicable in your place of residence remain
+              unaffected. Official legal or operator inquiries may be sent to{' '}
+              <a
+                href="mailto:qubnexa.official@gmail.com"
+                className="text-blue-600 dark:text-[#00DFFF] underline font-medium"
+              >
+                qubnexa.official@gmail.com
+              </a>
+              .
             </p>
           </section>
 

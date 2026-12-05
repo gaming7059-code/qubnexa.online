@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "include": ["/*"],
+  "exclude": [
+    "/assets/*",
+    "/branding/*",
+    "/pdfjs/*",
+    "/games/hex-drift/style.css",
+    "/games/hex-drift/script.js",
+    "/favicon.ico",
+    "/favicon.svg",
+    "/favicon-48x48.png",
+    "/apple-touch-icon.png",
+    "/icons.svg",
+    "/ads.txt",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/manifest.webmanifest",
+    "/ed59d0a9eae8459587f0fb6490402769.txt",
+    "/google44c6dcc957266163.html"
+  ]
+}
