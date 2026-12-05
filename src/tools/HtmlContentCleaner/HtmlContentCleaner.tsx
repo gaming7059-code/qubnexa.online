@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react'
+import React, { useState, useMemo, useSyncExternalStore } from 'react'
 import {
   Code2,
   Copy,
@@ -8,6 +8,10 @@ import {
   Sliders,
   FileCode,
 } from 'lucide-react'
+import {
+  convertSanitizedHtmlToMarkdown,
+  sanitizeHtmlContent,
+} from '../../utils/securitySanitizers'
 
 const SAMPLE_HTML = `<div class="MsoNormal" style="font-family: 'Calibri', sans-serif; font-size: 11pt; color: #222222; margin: 0px 0px 10px 0px; line-height: 1.5;">
   <h2 style="font-size: 18pt; color: #003366; margin-top: 15px;"><span style="font-weight: bold;">Essential Guide to Modern Web Standards</span></h2>
@@ -40,80 +44,26 @@ export const HtmlContentCleaner: React.FC = () => {
   // UI state
   const [viewMode, setViewMode] = useState<'clean_html' | 'markdown' | 'preview'>('clean_html')
   const [copied, setCopied] = useState(false)
+  const isClient = useSyncExternalStore(
+    () => () => {},
+    () => true,
+    () => false
+  )
 
-  // Cleaning Algorithm
+  // DOMParser allowlist sanitization (runs in browser; fail-closed during SSR)
   const cleanedHtml = useMemo(() => {
-    if (!rawHtml.trim()) return ''
-
-    let html = rawHtml
-
-    // 1. Remove script, style, iframe blocks
-    if (removeScriptsAndStyles) {
-      html = html
-        .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-        .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
-        .replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, '')
-    }
-
-    // 2. Remove inline styles
-    if (removeInlineStyles) {
-      html = html.replace(/\s*style="[^"]*"/gi, '').replace(/\s*style='[^']*'/gi, '')
-    }
-
-    // 3. Remove class and id attributes
-    if (removeClassAndId) {
-      html = html
-        .replace(/\s*class="[^"]*"/gi, '')
-        .replace(/\s*class='[^']*'/gi, '')
-        .replace(/\s*id="[^"]*"/gi, '')
-        .replace(/\s*id='[^']*'/gi, '')
-    }
-
-    // 4. Remove tracking and event attributes (onclick, onmouseover, data-*)
-    if (removeTrackingAttributes) {
-      html = html
-        .replace(/\s*on\w+="[^"]*"/gi, '')
-        .replace(/\s*on\w+='[^']*'/gi, '')
-        .replace(/\s*data-[\w-]+="[^"]*"/gi, '')
-        .replace(/\s*data-[\w-]+='[^']*'/gi, '')
-    }
-
-    // 4b. Strip dangerous protocol schemes in href and src (javascript:, data:, vbscript:)
-    html = html.replace(/\s*(?:href|src)=["'](?:javascript|vbscript|data):[^"']*["']/gi, '')
-
-    // 5. Normalize b -> strong, i -> em
-    if (normalizeSemanticTags) {
-      html = html
-        .replace(/<b>/gi, '<strong>')
-        .replace(/<\/b>/gi, '</strong>')
-        .replace(/<i>/gi, '<em>')
-        .replace(/<\/i>/gi, '</em>')
-    }
-
-    // 6. Unwrap redundant div and span wrappers (preserve content)
-    if (unwrapDivsAndSpans) {
-      // Remove opening and closing spans
-      html = html.replace(/<span\b[^>]*>/gi, '').replace(/<\/span>/gi, '')
-      // Replace outer divs with paragraphs if not followed by tag
-      html = html.replace(/<div\b[^>]*>/gi, '<p>').replace(/<\/div>/gi, '</p>')
-    }
-
-    // 7. Remove empty tags (e.g. <p></p>, <strong></strong>, <p>&nbsp;</p>)
-    if (removeEmptyTags) {
-      html = html
-        .replace(/<(\w+)\b[^>]*>\s*(?:&nbsp;)?\s*<\/\1>/gi, '')
-        .replace(/<p>\s*<\/p>/gi, '')
-    }
-
-    // Clean up multiple extra spaces and newlines
-    html = html
-      .replace(/\n\s*\n\s*\n/g, '\n\n')
-      .replace(/<p><p>/gi, '<p>')
-      .replace(/<\/p><\/p>/gi, '</p>')
-      .trim()
-
-    return html
+    if (!isClient || !rawHtml.trim()) return ''
+    return sanitizeHtmlContent(rawHtml, {
+      removeInlineStyles,
+      removeClassAndId,
+      removeEmptyTags,
+      removeScriptsAndStyles,
+      unwrapDivsAndSpans,
+      normalizeSemanticTags,
+      removeTrackingAttributes,
+    })
   }, [
+    isClient,
     rawHtml,
     removeInlineStyles,
     removeClassAndId,
@@ -124,28 +74,11 @@ export const HtmlContentCleaner: React.FC = () => {
     removeTrackingAttributes,
   ])
 
-  // Convert Clean HTML to Markdown
+  // Convert sanitized HTML to Markdown via DOM traversal
   const markdownOutput = useMemo(() => {
-    let md = cleanedHtml
-      .replace(/<h1\b[^>]*>(.*?)<\/h1>/gi, '# $1\n\n')
-      .replace(/<h2\b[^>]*>(.*?)<\/h2>/gi, '## $1\n\n')
-      .replace(/<h3\b[^>]*>(.*?)<\/h3>/gi, '### $1\n\n')
-      .replace(/<strong\b[^>]*>(.*?)<\/strong>/gi, '**$1**')
-      .replace(/<em\b[^>]*>(.*?)<\/em>/gi, '*$1*')
-      .replace(/<a\b[^>]*href="([^"]*)"[^>]*>(.*?)<\/a>/gi, '[$2]($1)')
-      .replace(/<li\b[^>]*>(.*?)<\/li>/gi, '- $1\n')
-      .replace(/<ul\b[^>]*>|<\/ul>/gi, '\n')
-      .replace(/<ol\b[^>]*>|<\/ol>/gi, '\n')
-      .replace(/<p\b[^>]*>(.*?)<\/p>/gi, '$1\n\n')
-      .replace(/<blockquote\b[^>]*>(.*?)<\/blockquote>/gi, '> $1\n\n')
-      .replace(/<hr\b[^>]*\/?>/gi, '\n---\n')
-      .replace(/<\/?[^>]+(>|$)/g, '')
-      .replace(/&nbsp;/g, ' ')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim()
-
-    return md
-  }, [cleanedHtml])
+    if (!isClient || !cleanedHtml) return ''
+    return convertSanitizedHtmlToMarkdown(cleanedHtml)
+  }, [isClient, cleanedHtml])
 
   // Stats calculation
   const stats = useMemo(() => {
@@ -169,11 +102,16 @@ export const HtmlContentCleaner: React.FC = () => {
 
   const handleDownload = () => {
     const ext = viewMode === 'markdown' ? 'md' : 'html'
-    const blob = new Blob([currentOutput], { type: 'text/plain;charset=utf-8' })
+    const mimeType = viewMode === 'markdown' ? 'text/markdown;charset=utf-8' : 'text/html;charset=utf-8'
+    const blob = new Blob([currentOutput], { type: mimeType })
+    const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
-    link.href = URL.createObjectURL(blob)
+    link.href = url
     link.download = `cleaned-content.${ext}`
+    document.body.appendChild(link)
     link.click()
+    document.body.removeChild(link)
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   return (
@@ -313,14 +251,15 @@ export const HtmlContentCleaner: React.FC = () => {
                 Remove all class="..." and id="..." attributes
               </label>
 
-              <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
+              <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300 opacity-90">
                 <input
                   type="checkbox"
-                  checked={removeScriptsAndStyles}
-                  onChange={(e) => setRemoveScriptsAndStyles(e.target.checked)}
+                  checked={true}
+                  disabled
+                  onChange={() => setRemoveScriptsAndStyles(true)}
                   className="rounded text-blue-600 focus:ring-blue-500"
                 />
-                Strip &lt;script&gt;, &lt;style&gt;, and &lt;iframe&gt; blocks
+                Always strip &lt;script&gt;, &lt;style&gt;, &lt;svg&gt;, &lt;iframe&gt;, and active vectors
               </label>
 
               <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
@@ -343,14 +282,15 @@ export const HtmlContentCleaner: React.FC = () => {
                 Normalize legacy &lt;b&gt; to &lt;strong&gt; and &lt;i&gt; to &lt;em&gt;
               </label>
 
-              <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
+              <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300 opacity-90">
                 <input
                   type="checkbox"
-                  checked={removeTrackingAttributes}
-                  onChange={(e) => setRemoveTrackingAttributes(e.target.checked)}
+                  checked={true}
+                  disabled
+                  onChange={() => setRemoveTrackingAttributes(true)}
                   className="rounded text-blue-600 focus:ring-blue-500"
                 />
-                Remove onclick and data-* tracking event attributes
+                Always remove on* handlers, dangerous URIs, and data-* attributes
               </label>
 
               <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">

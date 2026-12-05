@@ -8,6 +8,7 @@ import {
   HelpCircle,
   Layers,
 } from 'lucide-react'
+import { buildCsvContent, downloadCsvBlob, toCsvNumber } from '../../utils/securitySanitizers'
 
 interface CountryPreset {
   country: string
@@ -187,24 +188,18 @@ export const EcommerceVatImportCalculator: React.FC = () => {
   const handleExportCSV = () => {
     const headers = ['Cost Component', 'Total Amount ($)', 'Per Unit ($)', '% of Total Landed Cost']
     const rows = [
-      ['Product Goods (FOB)', calculations.totalGoodsFOB.toFixed(2), Number(unitCost).toFixed(2), `${calculations.pctGoods.toFixed(1)}%`],
-      ['Freight & Cargo Insurance', (Number(shippingCost) + Number(insuranceCost)).toFixed(2), calculations.shippingPerUnit.toFixed(2), `${calculations.pctShipping.toFixed(1)}%`],
-      [`Customs Duty (${dutyRate}%)`, calculations.dutyAmount.toFixed(2), calculations.dutyPerUnit.toFixed(2), `${calculations.pctDuty.toFixed(1)}%`],
-      ['Brokerage & Handling Fees', Number(clearanceFee).toFixed(2), calculations.feesPerUnit.toFixed(2), `${calculations.pctFees.toFixed(1)}%`],
-      [`Import VAT / GST (${activeVatRate}%)`, calculations.vatAmount.toFixed(2), calculations.vatPerUnit.toFixed(2), `${calculations.pctVat.toFixed(1)}%`],
-      ['TOTAL LANDED COST', calculations.totalLandedCost.toFixed(2), calculations.landedCostPerUnit.toFixed(2), '100.0%'],
-      ['TARGET RETAIL PRICE', (Number(targetRetailPrice) * calculations.qty).toFixed(2), Number(targetRetailPrice).toFixed(2), '—'],
-      ['PROJECTED NET PROFIT', calculations.totalProjectedProfit.toFixed(2), calculations.profitPerUnit.toFixed(2), `${calculations.profitMarginPct.toFixed(1)}% margin`],
+      ['Product Goods (FOB)', toCsvNumber(calculations.totalGoodsFOB), toCsvNumber(Number(unitCost)), `${calculations.pctGoods.toFixed(1)}%`],
+      ['Freight & Cargo Insurance', toCsvNumber(Number(shippingCost) + Number(insuranceCost)), toCsvNumber(calculations.shippingPerUnit), `${calculations.pctShipping.toFixed(1)}%`],
+      [`Customs Duty (${dutyRate}%)`, toCsvNumber(calculations.dutyAmount), toCsvNumber(calculations.dutyPerUnit), `${calculations.pctDuty.toFixed(1)}%`],
+      ['Brokerage & Handling Fees', toCsvNumber(Number(clearanceFee)), toCsvNumber(calculations.feesPerUnit), `${calculations.pctFees.toFixed(1)}%`],
+      [`Import VAT / GST (${activeVatRate}%)`, toCsvNumber(calculations.vatAmount), toCsvNumber(calculations.vatPerUnit), `${calculations.pctVat.toFixed(1)}%`],
+      ['TOTAL LANDED COST', toCsvNumber(calculations.totalLandedCost), toCsvNumber(calculations.landedCostPerUnit), '100.0%'],
+      ['TARGET RETAIL PRICE', toCsvNumber(Number(targetRetailPrice) * calculations.qty), toCsvNumber(Number(targetRetailPrice)), '—'],
+      ['PROJECTED NET PROFIT', toCsvNumber(calculations.totalProjectedProfit), toCsvNumber(calculations.profitPerUnit), `${calculations.profitMarginPct.toFixed(1)}% margin`],
     ]
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
-    const encodedUri = encodeURI(csvContent)
-    const link = document.createElement('a')
-    link.setAttribute('href', encodedUri)
-    link.setAttribute('download', `qubnexa-landed-cost-quote-${new Date().toISOString().split('T')[0]}.csv`)
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
+    const csvContent = buildCsvContent(headers, rows)
+    downloadCsvBlob(csvContent, `qubnexa-landed-cost-quote-${new Date().toISOString().split('T')[0]}.csv`)
   }
 
   const handleReset = () => {

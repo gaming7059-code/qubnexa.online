@@ -14,6 +14,7 @@ import {
   BarChart3,
   HelpCircle,
 } from 'lucide-react'
+import { buildCsvContent, downloadCsvBlob, toCsvNumber } from '../../utils/securitySanitizers'
 
 export interface PriceEntry {
   id: string
@@ -237,7 +238,7 @@ export const CompetitorPricingTracker: React.FC = () => {
     }
   }, [myPrice, stats, filteredEntries])
 
-  // Export CSV
+  // Export CSV (formula-safe Blob download)
   const handleExportCSV = () => {
     if (filteredEntries.length === 0) return
     const headers = ['Competitor', 'Product', 'Current Price', 'Previous Price', 'Currency', 'Difference', '% Change', 'Last Checked', 'Notes']
@@ -245,26 +246,20 @@ export const CompetitorPricingTracker: React.FC = () => {
       const diff = e.currentPrice - e.previousPrice
       const pct = e.previousPrice > 0 ? ((diff / e.previousPrice) * 100).toFixed(1) : '0.0'
       return [
-        `"${e.competitor.replace(/"/g, '""')}"`,
-        `"${e.product.replace(/"/g, '""')}"`,
-        e.currentPrice.toFixed(2),
-        e.previousPrice.toFixed(2),
+        e.competitor,
+        e.product,
+        toCsvNumber(e.currentPrice),
+        toCsvNumber(e.previousPrice),
         e.currency,
-        diff.toFixed(2),
+        toCsvNumber(diff),
         `${pct}%`,
         e.lastChecked,
-        `"${e.notes.replace(/"/g, '""')}"`,
-      ].join(',')
+        e.notes,
+      ]
     })
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows].join('\n')
-    const encodedUri = encodeURI(csvContent)
-    const link = document.createElement('a')
-    link.setAttribute('href', encodedUri)
-    link.setAttribute('download', `qubnexa-competitor-pricing-${new Date().toISOString().split('T')[0]}.csv`)
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
+    const csvContent = buildCsvContent(headers, rows)
+    downloadCsvBlob(csvContent, `qubnexa-competitor-pricing-${new Date().toISOString().split('T')[0]}.csv`)
   }
 
   // Copy Summary

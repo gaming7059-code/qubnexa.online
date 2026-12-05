@@ -9,6 +9,7 @@ import {
   Building2,
   Scale,
 } from 'lucide-react'
+import { generatePrivacyPolicy } from '../../utils/securitySanitizers'
 
 export const PrivacyPolicyGenerator: React.FC = () => {
   // 1. General Profile
@@ -49,130 +50,31 @@ export const PrivacyPolicyGenerator: React.FC = () => {
     return new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })
   }, [])
 
-  // Generated Text Template
-  const policyMarkdown = useMemo(() => {
-    const dataList: string[] = []
-    if (collectsName) dataList.push('- Name and contact credentials')
-    if (collectsEmail) dataList.push('- Email address')
-    if (collectsPhone) dataList.push('- Phone number')
-    if (collectsAddress) dataList.push('- Billing and physical shipping address')
-    if (collectsPayment) dataList.push('- Payment and transaction data (processed securely via PCI-compliant payment gateways)')
-    if (collectsIpAddress) dataList.push('- IP address, browser type, device identifiers, and operating system telemetry')
-
-    return `# Privacy Policy for ${siteName}
-
-**Last Updated & Effective Date:** ${effectiveDate}
-
-This Privacy Policy describes how **${companyName}** ("we", "us", or "our"), operating the website and services at **[${siteUrl}](${siteUrl})** (the "Service"), collects, uses, protects, and discloses your personal information.
-
-By accessing or using our Service, you signify that you have read, understood, and agree to the collection and use of your information in accordance with this Privacy Policy.
-
----
-
-## 1. Information We Collect
-
-We collect information that you directly provide to us, as well as data gathered automatically when you navigate and interact with our Service:
-
-### Personal Information You Provide Directly:
-${dataList.length > 0 ? dataList.join('\n') : '- No sensitive personal information is actively requested from casual visitors.'}
-
-${
-  usesCookies
-    ? `### Automatically Collected Log and Device Data:
-When you browse the Service, our servers automatically log standard network metadata including your Internet Protocol (IP) address, browser version, pages visited, time and date of visits, and referring URLs.`
-    : ''
-}
-
----
-
-## 2. How We Use Your Information
-
-We use the collected information for specific, legitimate business purposes, including:
-- Operating, maintaining, and improving our Service features.
-- Processing your transactions, orders, and subscriptions safely.
-- Sending transactional updates, service notices, and customer support communications.
-- Detecting, investigating, and preventing fraudulent activities or security incidents.
-- Complying with applicable legal, accounting, and regulatory obligations.
-
----
-
-## 3. Third-Party Service Providers & Data Processors
-
-We do not sell, rent, or trade your personal information. We may share limited data with trusted third-party service providers who assist us in operating our platform under strict confidentiality agreements:
-
-${hasCloudHosting ? '- **Cloud Hosting & Infrastructure:** To securely store data and host website applications.' : ''}
-${hasPaymentProcessors ? '- **Payment Gateways:** To process encrypted payment transactions without storing raw card numbers on our servers.' : ''}
-${hasEmailService ? '- **Email Communications:** To deliver transactional notices and service messages.' : ''}
-${usesGoogleAnalytics ? '- **Web Analytics (e.g. Google Analytics):** To analyze aggregate usage metrics and enhance user experience.' : ''}
-${usesMarketingPixels ? '- **Advertising & Marketing Networks:** To measure campaign performance and deliver relevant promotions.' : ''}
-
----
-
-## 4. Cookies and Tracking Technologies
-
-${
-  usesCookies
-    ? `Our Service uses cookies and similar browser storage mechanisms (session cookies, persistent cookies, and local storage) to maintain user preferences, ensure site security, and analyze performance. You may configure your web browser to refuse all cookies or notify you when a cookie is sent; however, disabling essential cookies may impact certain platform functions.`
-    : `Our Service does not rely on invasive tracking cookies for standard browsing.`
-}
-
----
-
-${
-  includeGdpr
-    ? `## 5. Your Rights Under General Data Protection Regulation (GDPR)
-
-If you are a resident of the European Economic Area (EEA) or United Kingdom, you hold specific statutory data protection rights under the GDPR:
-- **Right to Access:** Request copies of your personal data held by us.
-- **Right to Rectification:** Request corrections of inaccurate or incomplete information.
-- **Right to Erasure ("Right to be Forgotten"):** Request deletion of your personal data under certain conditions.
-- **Right to Restrict Processing:** Request limitation of data processing under statutory grounds.
-- **Right to Data Portability:** Receive your information in a structured, machine-readable format.
-- **Right to Withdraw Consent:** Revoke previously granted consent at any time without retroactive penalties.
-
-To exercise any of these rights, please contact our data team at **${contactEmail}**.`
-    : ''
-}
-
-${
-  includeCcpa
-    ? `## 6. California Consumer Privacy Rights (CCPA / CPRA)
-
-Under the California Consumer Privacy Act (CCPA) and California Privacy Rights Act (CPRA), California residents are entitled to:
-- Know what categories of personal information are collected and shared.
-- Request deletion of personal information collected from them.
-- Opt-out of the "sale" or "sharing" of personal information. **We do not sell your personal data.**
-- Non-discrimination for exercising your statutory privacy rights.
-
-Inquiries may be submitted via email to **${contactEmail}**.`
-    : ''
-}
-
-${
-  includeCoppa
-    ? `## 7. Children's Online Privacy Protection (COPPA)
-
-Our Service is not directed to individuals under the age of 13 (or under 16 in the European Union). We do not knowingly collect personal data from children. If you become aware that a child has provided us with personal information without parental verification, please contact us immediately so we can purge such records.`
-    : ''
-}
-
----
-
-## 8. Data Security & Storage
-
-We employ industry-standard technical and organizational security measures—including TLS/SSL cryptographic encryption, access control policies, and regular monitoring—to protect your personal information against unauthorized disclosure, loss, or alteration.
-
----
-
-## 9. Contact Us
-
-If you have questions, feedback, or requests regarding this Privacy Policy, please contact our privacy compliance team:
-
-- **Company:** ${companyName}
-- **Website:** [${siteUrl}](${siteUrl})
-- **Email:** ${contactEmail}
-- **Jurisdiction:** ${jurisdiction}
-`
+  // Generated safe Markdown & HTML output
+  const { markdown: policyMarkdown, html: policyHtml, validSiteUrl } = useMemo(() => {
+    return generatePrivacyPolicy({
+      siteName,
+      siteUrl,
+      companyName,
+      contactEmail,
+      jurisdiction,
+      effectiveDate,
+      collectsName,
+      collectsEmail,
+      collectsPhone,
+      collectsAddress,
+      collectsPayment,
+      collectsIpAddress,
+      usesCookies,
+      usesGoogleAnalytics,
+      usesMarketingPixels,
+      hasPaymentProcessors,
+      hasCloudHosting,
+      hasEmailService,
+      includeGdpr,
+      includeCcpa,
+      includeCoppa,
+    })
   }, [
     siteName,
     siteUrl,
@@ -197,19 +99,6 @@ If you have questions, feedback, or requests regarding this Privacy Policy, plea
     includeCoppa,
   ])
 
-  // HTML Formatted Output
-  const policyHtml = useMemo(() => {
-    return `<div class="privacy-policy-container" style="max-width:800px;margin:0 auto;font-family:sans-serif;line-height:1.6;color:#333;">
-${policyMarkdown
-  .replace(/^# (.*$)/gim, '<h1 style="color:#111;font-size:28px;margin-bottom:8px;">$1</h1>')
-  .replace(/^## (.*$)/gim, '<h2 style="color:#222;font-size:20px;margin-top:24px;border-bottom:1px solid #eee;padding-bottom:6px;">$1</h2>')
-  .replace(/^### (.*$)/gim, '<h3 style="color:#333;font-size:16px;margin-top:16px;">$1</h3>')
-  .replace(/^\*\*([^*]+)\*\*/gim, '<strong>$1</strong>')
-  .replace(/\n\n/g, '</p><p>')
-  .replace(/^- (.*$)/gim, '<li>$1</li>')}
-</div>`
-  }, [policyMarkdown])
-
   const currentContent = viewFormat === 'html' ? policyHtml : policyMarkdown
 
   const handleCopy = async () => {
@@ -225,14 +114,17 @@ ${policyMarkdown
   const handleDownload = () => {
     const ext = viewFormat === 'html' ? 'html' : 'md'
     const blob = new Blob([currentContent], {
-      type: viewFormat === 'html' ? 'text/html' : 'text/markdown',
+      type: viewFormat === 'html' ? 'text/html;charset=utf-8' : 'text/markdown;charset=utf-8',
     })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
+    const slug = siteName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'site'
     link.href = url
-    link.download = `privacy-policy-${siteName.toLowerCase().replace(/\s+/g, '-')}.${ext}`
+    link.download = `privacy-policy-${slug}.${ext}`
+    document.body.appendChild(link)
     link.click()
-    URL.revokeObjectURL(url)
+    document.body.removeChild(link)
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   return (
@@ -325,6 +217,11 @@ ${policyMarkdown
                   onChange={(e) => setSiteUrl(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none"
                 />
+                {siteUrl.trim() && !validSiteUrl && (
+                  <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                    Enter a valid http:// or https:// URL to include an active link in exported HTML.
+                  </p>
+                )}
               </div>
 
               <div>

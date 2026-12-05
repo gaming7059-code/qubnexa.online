@@ -12,6 +12,7 @@ import {
   CheckSquare,
   Square,
 } from 'lucide-react'
+import { buildCsvContent, downloadCsvBlob } from '../../utils/securitySanitizers'
 
 interface PlatformChannelPreset {
   id: string
@@ -231,30 +232,25 @@ export const BulkUtmBuilder: React.FC = () => {
     }
   }
 
-  // Export CSV
+  // Export CSV (formula-safe Blob download preserving # URL fragments)
   const exportCsv = () => {
     const validItems = items.filter((i) => i.isValid)
     if (validItems.length === 0) return
 
     const headers = ['Original URL', 'UTM Source', 'UTM Medium', 'UTM Campaign', 'UTM Term', 'UTM Content', 'Final Tagged URL']
     const rows = validItems.map((item) => [
-      `"${item.originalUrl.replace(/"/g, '""')}"`,
-      `"${item.source.replace(/"/g, '""')}"`,
-      `"${item.medium.replace(/"/g, '""')}"`,
-      `"${item.campaign.replace(/"/g, '""')}"`,
-      `"${item.term.replace(/"/g, '""')}"`,
-      `"${item.content.replace(/"/g, '""')}"`,
-      `"${item.finalUrl.replace(/"/g, '""')}"`,
+      item.originalUrl,
+      item.source,
+      item.medium,
+      item.campaign,
+      item.term,
+      item.content,
+      item.finalUrl,
     ])
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n')
-    const encodedUri = encodeURI(csvContent)
-    const link = document.createElement('a')
-    link.setAttribute('href', encodedUri)
-    link.setAttribute('download', `qubnexa_bulk_utm_${campaign || 'campaign'}.csv`)
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
+    const csvContent = buildCsvContent(headers, rows)
+    const safeSlug = (campaign || 'campaign').replace(/[^a-zA-Z0-9_-]+/g, '_')
+    downloadCsvBlob(csvContent, `qubnexa_bulk_utm_${safeSlug}.csv`)
   }
 
   return (
