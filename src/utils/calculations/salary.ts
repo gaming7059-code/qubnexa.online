@@ -32,6 +32,7 @@ export interface SalaryBreakdownData {
   annualProfessionalTax: number
   annualTotalDeductions: number
   estimatedAnnualTakeHome: number
+  exceedsCTC: boolean
 }
 
 export interface SalaryResult {
@@ -53,14 +54,14 @@ export function calculateSalaryBreakdown(inputs: SalaryInputs): SalaryResult {
   } = inputs
 
   if (
-    Number.isNaN(annualCTC) ||
-    Number.isNaN(basicPercent) ||
-    Number.isNaN(hraPercent) ||
-    Number.isNaN(monthlyOtherAllowances) ||
-    Number.isNaN(employeePFPercent) ||
-    Number.isNaN(monthlyProfessionalTax)
+    !Number.isFinite(annualCTC) ||
+    !Number.isFinite(basicPercent) ||
+    !Number.isFinite(hraPercent) ||
+    !Number.isFinite(monthlyOtherAllowances) ||
+    !Number.isFinite(employeePFPercent) ||
+    !Number.isFinite(monthlyProfessionalTax)
   ) {
-    return { success: false, error: 'Please enter valid numerical values.' }
+    return { success: false, error: 'Please enter valid finite numerical values.' }
   }
 
   if (annualCTC < 0) {
@@ -113,6 +114,14 @@ export function calculateSalaryBreakdown(inputs: SalaryInputs): SalaryResult {
   const estimatedMonthlyTakeHome = Math.max(0, monthlyGrossSalary - monthlyTotalDeductions)
   const estimatedAnnualTakeHome = estimatedMonthlyTakeHome * 12
 
+  if (
+    !Number.isFinite(annualGrossSalary) ||
+    !Number.isFinite(annualTotalDeductions) ||
+    !Number.isFinite(estimatedAnnualTakeHome)
+  ) {
+    return { success: false, error: 'Calculated values exceed supported numerical precision.' }
+  }
+
   return {
     success: true,
     data: {
@@ -133,6 +142,7 @@ export function calculateSalaryBreakdown(inputs: SalaryInputs): SalaryResult {
       annualProfessionalTax: round2(annualProfessionalTax),
       annualTotalDeductions: round2(annualTotalDeductions),
       estimatedAnnualTakeHome: round2(estimatedAnnualTakeHome),
+      exceedsCTC: annualGrossSalary > annualCTC,
     },
   }
 }

@@ -1,7 +1,24 @@
 /**
  * Date & Time Calculator Core Engine
- * Timezone-safe local calendar arithmetic, leap year validation, and business working days.
+ * Strict local calendar arithmetic, leap year validation, clamped month math, and O(1) working days.
  */
+
+import {
+  addClampedMonthsToParts,
+  addDaysToParts,
+  countWeekdaysInRange,
+  diffCalendarYMD,
+  formatIsoDateParts,
+  getDaysInMonth,
+  getUtcDayOfWeek,
+  getWeekdayName,
+  isLeapYear,
+  parseStrictIsoDateParts,
+  partsToLocalNoonDate,
+  toUtcEpochDays,
+} from './dateCalendar.ts'
+
+export { isLeapYear, getDaysInMonth }
 
 export interface DateDifferenceResult {
   years: number
@@ -38,31 +55,7 @@ export interface CountdownResult {
   formattedTarget: string
 }
 
-/**
- * Checks whether a given year is a leap year in the Gregorian calendar
- */
-export function isLeapYear(year: number): boolean {
-  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
-}
-
-/**
- * Returns exact days in a given month (0-indexed month)
- */
-export function getDaysInMonth(year: number, monthIndex: number): number {
-  const daysInMonths = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-  return daysInMonths[monthIndex] ?? 30
-}
-
-/**
- * Parses YYYY-MM-DD safely at local noon (12:00:00) to avoid any timezone boundary slips
- */
-export function parseLocalDate(dateStr: string): Date {
-  const parts = dateStr.split('-').map(Number)
-  if (parts.length < 3 || isNaN(parts[0]) || isNaN(parts[1]) || isNaN(parts[2])) {
-    return new Date()
-  }
-  return new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0)
-}
+const MAX_ADD_SUBTRACT_AMOUNT = 10_000
 
 /**
  * Formats a Date object to YYYY-MM-DD
@@ -87,79 +80,32 @@ export function formatHumanDate(date: Date): string {
 }
 
 /**
- * Calculates exact date difference with year/month/day breakdown and working days
+ * Parses YYYY-MM-DD strictly at local noon (12:00:00) or returns null on malformed/impossible dates
+ */
+export function parseLocalDate(dateStr: string): Date | null {
+  const parts = parseStrictIsoDateParts(dateStr)
+  return parts ? partsToLocalNoonDate(parts) : null
+}
+
+/**
+ * Calculates exact non-negative date difference with year/month/day breakdown and O(1) working days
  */
 export function calculateDateDifference(
   startDateStr: string,
   endDateStr: string,
   includeEndDate = false
-): DateDifferenceResult {
-  let start = parseLocalDate(startDateStr)
-  let end = parseLocalDate(endDateStr)
+): DateDifferenceResult | null {
+  const sParts = parseStrictIsoDateParts(startDateStr)
+  const eParts = parseStrictIsoDateParts(endDateStr)
+  if (!sParts || !eParts) return null
 
-  const isReversed = start.getTime() > end.getTime()
-  if (isReversed) {
-    const temp = start
-    start = end
-    end = temp
-  }
+  const isReversed = toUtcEpochDays(sParts) > toUtcEpochDays(eParts)
+  const start = isReversed ? eParts : sParts
+  const rawEnd = isReversed ? sParts : eParts
+  const end = includeEndDate ? addDaysToParts(rawEnd, 1) : rawEnd
 
-  // Exact calendar difference in years, months, and days
-  let sYear = start.getFullYear()
-  let sMonth = start.getMonth()
-  let sDay = start.getDate()
-
-  const eYear = end.getFullYear()
-  const eMonth = end.getMonth()
-  let eDay = end.getDate()
-
-  if (includeEndDate) {
-    eDay += 1
-  }
-
-  let years = eYear - sYear
-  let months = eMonth - sMonth
-  let days = eDay - sDay
-
-  if (days < 0) {
-    // Borrow days from previous month
-    const prevMonth = (eMonth - 1 + 12) % 12
-    const prevYear = eMonth === 0 ? eYear - 1 : eYear
-    const daysInPrevMonth = getDaysInMonth(prevYear, prevMonth)
-    days += daysInPrevMonth
-    months -= 1
-  }
-
-  if (months < 0) {
-    months += 12
-    years -= 1
-  }
-
-  // Total calendar days
-  const oneDayMs = 24 * 60 * 60 * 1000
-  let totalDays = Math.round((end.getTime() - start.getTime()) / oneDayMs)
-  if (includeEndDate) {
-    totalDays += 1
-  }
-
-  // Calculate working days (Monday-Friday) and weekend days (Saturday-Sunday)
-  let workingDays = 0
-  let weekendDays = 0
-  const loopDate = new Date(start)
-  const loopEnd = new Date(end)
-  if (includeEndDate) {
-    loopEnd.setDate(loopEnd.getDate() + 1)
-  }
-
-  while (loopDate < loopEnd) {
-    const dayOfWeek = loopDate.getDay() // 0 = Sunday, 6 = Saturday
-    if (dayOfWeek === 0 || dayOfWeek === 6) {
-      weekendDays++
-    } else {
-      workingDays++
-    }
-    loopDate.setDate(loopDate.getDate() + 1)
-  }
+  const { years, months, days, totalDays } = diffCalendarYMD(start, end)
+  const { workingDays, weekendDays } = countWeekdaysInRange(start, end)
 
   const totalWeeks = Math.floor(totalDays / 7)
   const remainingDaysAfterWeeks = totalDays % 7
@@ -190,7 +136,7 @@ export function calculateDateDifference(
 }
 
 /**
- * Adds or subtracts days, weeks, months, or years from a base date
+ * Adds or subtracts days, weeks, months, or years from a base date with month-end clamping and bounded weekday loops
  */
 export function calculateAddSubtractDate(
   baseDateStr: string,
@@ -198,59 +144,79 @@ export function calculateAddSubtractDate(
   unit: 'days' | 'weeks' | 'months' | 'years',
   operation: 'add' | 'subtract',
   skipWeekends = false
-): AddSubtractResult {
-  const base = parseLocalDate(baseDateStr)
+): AddSubtractResult | null {
+  const base = parseStrictIsoDateParts(baseDateStr)
+  if (!base || !Number.isFinite(amount) || amount < 0 || amount > MAX_ADD_SUBTRACT_AMOUNT) {
+    return null
+  }
+
+  const intAmount = Math.round(amount)
   const sign = operation === 'add' ? 1 : -1
-  const target = new Date(base)
+  let target = base
 
   if (skipWeekends && unit === 'days') {
-    // Step by business days only
-    let remaining = Math.abs(amount)
-    while (remaining > 0) {
-      target.setDate(target.getDate() + sign)
-      const day = target.getDay()
-      if (day !== 0 && day !== 6) {
-        remaining--
+    // O(1) 5-day business week jump + bounded <= 6 step tail loop
+    const fullWeeks = Math.floor(intAmount / 5)
+    let rem = intAmount % 5
+    if (fullWeeks > 0) {
+      // Shift to nearest business weekday if starting on weekend and moving whole weeks
+      let dow = getUtcDayOfWeek(target)
+      if (dow === 6 || dow === 0) {
+        let steps = 5
+        while (steps > 0) {
+          target = addDaysToParts(target, sign)
+          dow = getUtcDayOfWeek(target)
+          if (dow !== 0 && dow !== 6) steps--
+        }
+        target = addDaysToParts(target, sign * (fullWeeks - 1) * 7)
+      } else {
+        target = addDaysToParts(target, sign * fullWeeks * 7)
       }
+    }
+    while (rem > 0) {
+      target = addDaysToParts(target, sign)
+      const dow = getUtcDayOfWeek(target)
+      if (dow !== 0 && dow !== 6) rem--
     }
   } else {
     switch (unit) {
       case 'days':
-        target.setDate(target.getDate() + sign * amount)
+        target = addDaysToParts(base, sign * intAmount)
         break
       case 'weeks':
-        target.setDate(target.getDate() + sign * amount * 7)
+        target = addDaysToParts(base, sign * intAmount * 7)
         break
-      case 'months': {
-        const expectedMonth = target.getMonth() + sign * amount
-        target.setMonth(expectedMonth)
+      case 'months':
+        target = addClampedMonthsToParts(base, sign * intAmount)
         break
-      }
       case 'years':
-        target.setFullYear(target.getFullYear() + sign * amount)
+        target = addClampedMonthsToParts(base, sign * intAmount * 12)
         break
     }
   }
 
-  const dayOfWeekName = target.toLocaleDateString('en-IN', { weekday: 'long' })
-  const dayOfWeekIndex = target.getDay()
-  const isWeekend = dayOfWeekIndex === 0 || dayOfWeekIndex === 6
-  const diffDays = Math.round((target.getTime() - base.getTime()) / (24 * 60 * 60 * 1000))
+  const dow = getUtcDayOfWeek(target)
+  const isWeekend = dow === 0 || dow === 6
+  const relativeDays = toUtcEpochDays(target) - toUtcEpochDays(base)
 
   return {
-    targetDate: formatLocalDateToISO(target),
-    formattedDate: formatHumanDate(target),
-    dayOfWeek: dayOfWeekName,
+    targetDate: formatIsoDateParts(target),
+    formattedDate: formatHumanDate(partsToLocalNoonDate(target)),
+    dayOfWeek: getWeekdayName(target),
     isWeekend,
-    relativeDays: diffDays,
+    relativeDays,
   }
 }
 
 /**
  * Computes live countdown from now until target date
  */
-export function calculateLiveCountdown(targetDateStr: string): CountdownResult {
-  const target = parseLocalDate(targetDateStr)
+export function calculateLiveCountdown(targetDateStr: string): CountdownResult | null {
+  const targetParts = parseStrictIsoDateParts(targetDateStr)
+  if (!targetParts) return null
+
+  const target = new Date(0)
+  target.setFullYear(targetParts.year, targetParts.month - 1, targetParts.day)
   target.setHours(0, 0, 0, 0)
   const now = new Date()
 
@@ -263,15 +229,14 @@ export function calculateLiveCountdown(targetDateStr: string): CountdownResult {
   const minutes = Math.floor((absSeconds % 3600) / 60)
   const seconds = absSeconds % 60
 
-  // Calculate working days left
   let workingDaysLeft = 0
-  if (!isPast && days > 0) {
-    const loop = new Date(now)
-    while (loop < target) {
-      const d = loop.getDay()
-      if (d !== 0 && d !== 6) workingDaysLeft++
-      loop.setDate(loop.getDate() + 1)
+  if (!isPast) {
+    const todayParts = {
+      year: now.getFullYear(),
+      month: now.getMonth() + 1,
+      day: now.getDate(),
     }
+    workingDaysLeft = countWeekdaysInRange(todayParts, targetParts).workingDays
   }
 
   return {
@@ -282,6 +247,6 @@ export function calculateLiveCountdown(targetDateStr: string): CountdownResult {
     seconds,
     totalSeconds: absSeconds,
     workingDaysLeft,
-    formattedTarget: formatHumanDate(target),
+    formattedTarget: formatHumanDate(partsToLocalNoonDate(targetParts)),
   }
 }

@@ -76,20 +76,26 @@ export function calculateSIP(
     return { success: false, error: 'Please enter valid numerical values.' }
   }
 
-  if (monthlyInvestment <= 0) {
-    return { success: false, error: 'Monthly investment must be greater than ₹0.' }
+  if (monthlyInvestment < SIP_BOUNDS.minMonthly || monthlyInvestment > SIP_BOUNDS.maxMonthly) {
+    return {
+      success: false,
+      error: `Monthly investment must be between ₹${SIP_BOUNDS.minMonthly.toLocaleString('en-IN')} and ₹${SIP_BOUNDS.maxMonthly.toLocaleString('en-IN')}.`,
+    }
   }
 
-  if (annualRate < 0 || annualRate > 50) {
+  if (annualRate < SIP_BOUNDS.minRate || annualRate > SIP_BOUNDS.maxRate) {
     return { success: false, error: 'Annual expected return rate must be between 0% and 50%.' }
   }
 
-  if (years < 1 || years > 40) {
+  if (years < SIP_BOUNDS.minYears || years > SIP_BOUNDS.maxYears) {
     return { success: false, error: 'Investment tenure must be between 1 and 40 years.' }
   }
 
-  const roundedYears = Math.min(Math.max(Math.round(years), 1), 40)
-  const totalMonths = roundedYears * 12
+  if (!Number.isInteger(years)) {
+    return { success: false, error: 'Investment tenure must be a whole number of years (1 to 40).' }
+  }
+
+  const totalMonths = years * 12
   const totalInvested = monthlyInvestment * totalMonths
 
   let maturityValue: number
@@ -107,17 +113,22 @@ export function calculateSIP(
     estimatedReturns = Math.max(0, maturityValue - totalInvested)
   }
 
-  // Calculate percentages cleanly preventing division by zero
+  if (!Number.isFinite(totalInvested) || !Number.isFinite(maturityValue) || !Number.isFinite(estimatedReturns)) {
+    return { success: false, error: 'Calculation exceeds safe numeric limits.' }
+  }
+
+  // Calculate percentages cleanly preventing division by zero and ensuring consistent 100.0% sum
   const safeMaturity = maturityValue > 0 ? maturityValue : 1
-  const investedPercentage = Math.min(100, Math.max(0, (totalInvested / safeMaturity) * 100))
-  const returnsPercentage = Math.min(100, Math.max(0, (estimatedReturns / safeMaturity) * 100))
+  const rawInvestedPct = Math.min(100, Math.max(0, (totalInvested / safeMaturity) * 100))
+  const investedPercentage = Number(rawInvestedPct.toFixed(1))
+  const returnsPercentage = maturityValue > 0 ? Number(Math.max(0, 100 - investedPercentage).toFixed(1)) : 0
   const wealthMultiplier = totalInvested > 0 ? maturityValue / totalInvested : 1
 
   // Year-by-year compounding progression
   const yearlyBreakdown: SipYearlyBreakdown[] = []
   const i = annualRate / 12 / 100
 
-  for (let y = 1; y <= roundedYears; y++) {
+  for (let y = 1; y <= years; y++) {
     const yMonths = y * 12
     const yInvested = monthlyInvestment * yMonths
     let yMaturity: number
@@ -146,13 +157,13 @@ export function calculateSIP(
     data: {
       monthlyInvestment,
       annualRate,
-      years: roundedYears,
+      years,
       totalMonths,
       totalInvested: Math.round(totalInvested),
       estimatedReturns: Math.round(estimatedReturns),
       maturityValue: Math.round(maturityValue),
-      investedPercentage: Number(investedPercentage.toFixed(1)),
-      returnsPercentage: Number(returnsPercentage.toFixed(1)),
+      investedPercentage,
+      returnsPercentage,
       wealthMultiplier: Number(wealthMultiplier.toFixed(2)),
       yearlyBreakdown,
       periodicSummary: {

@@ -3,6 +3,16 @@
  * Computes calendar differences, total units, and date addition/subtraction.
  */
 
+import {
+  addDaysToParts,
+  diffCalendarYMD,
+  formatIsoDateParts,
+  getWeekdayName,
+  parseStrictIsoDateParts,
+  partsToLocalNoonDate,
+  toUtcEpochDays,
+} from './dateCalendar.ts'
+
 export interface DateDifferenceResultData {
   years: number
   months: number
@@ -31,7 +41,7 @@ export interface DateCalcResult<T> {
   error?: string
 }
 
-const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+const MAX_DAY_OFFSET = 3_650_000
 
 /**
  * Mode 1: Calculate difference between two dates
@@ -44,47 +54,21 @@ export function calculateDateDifference(
     return { success: false, error: 'Please enter both start and end dates.' }
   }
 
-  const [sY, sM, sD] = startDateStr.split('-').map(Number)
-  const [eY, eM, eD] = endDateStr.split('-').map(Number)
+  const sParts = parseStrictIsoDateParts(startDateStr)
+  const eParts = parseStrictIsoDateParts(endDateStr)
 
-  if (!sY || !sM || !sD || !eY || !eM || !eD) {
+  if (!sParts || !eParts) {
     return { success: false, error: 'Please enter valid calendar dates.' }
   }
 
-  const sDate = new Date(sY, sM - 1, sD)
-  const eDate = new Date(eY, eM - 1, eD)
+  const isReversed = toUtcEpochDays(sParts) > toUtcEpochDays(eParts)
+  const [dStart, dEnd] = isReversed ? [eParts, sParts] : [sParts, eParts]
 
-  if (Number.isNaN(sDate.getTime()) || Number.isNaN(eDate.getTime())) {
-    return { success: false, error: 'Invalid date values entered.' }
-  }
-
-  // Check if dates are reversed
-  const isReversed = sDate.getTime() > eDate.getTime()
-  const [dStart, dEnd] = isReversed ? [eDate, sDate] : [sDate, eDate]
-
-  let years = dEnd.getFullYear() - dStart.getFullYear()
-  let months = dEnd.getMonth() - dStart.getMonth()
-  let days = dEnd.getDate() - dStart.getDate()
-
-  if (days < 0) {
-    months -= 1
-    // Days in preceding month
-    const prevMonthDays = new Date(dEnd.getFullYear(), dEnd.getMonth(), 0).getDate()
-    days += prevMonthDays
-  }
-
-  if (months < 0) {
-    years -= 1
-    months += 12
-  }
-
-  const diffMs = Math.abs(eDate.getTime() - sDate.getTime())
-  const totalDays = Math.round(diffMs / (1000 * 60 * 60 * 24))
+  const { years, months, days, totalDays } = diffCalendarYMD(dStart, dEnd)
   const totalWeeks = Math.floor(totalDays / 7)
   const remainingDays = totalDays % 7
   const totalMonths = years * 12 + months
 
-  // Format readable breakdown
   const parts: string[] = []
   if (years > 0) parts.push(`${years} ${years === 1 ? 'Year' : 'Years'}`)
   if (months > 0) parts.push(`${months} ${months === 1 ? 'Month' : 'Months'}`)
@@ -122,41 +106,35 @@ export function calculateAddSubtractDays(
     return { success: false, error: 'Please select a starting date.' }
   }
 
-  if (Number.isNaN(days) || days < 0 || !Number.isFinite(days)) {
+  if (!Number.isFinite(days) || days <= 0 || days > MAX_DAY_OFFSET) {
     return { success: false, error: 'Please enter a valid positive number of days.' }
   }
 
-  const [sY, sM, sD] = startDateStr.split('-').map(Number)
-  if (!sY || !sM || !sD) {
+  const startParts = parseStrictIsoDateParts(startDateStr)
+  if (!startParts) {
     return { success: false, error: 'Invalid starting date.' }
   }
 
-  const date = new Date(sY, sM - 1, sD)
-  if (Number.isNaN(date.getTime())) {
-    return { success: false, error: 'Invalid calendar date.' }
+  const roundedDays = Math.round(days)
+  const dayOffset = operation === 'add' ? roundedDays : -roundedDays
+  const resultParts = addDaysToParts(startParts, dayOffset)
+  if (resultParts.year < 1 || resultParts.year > 9999) {
+    return { success: false, error: 'Resulting date is outside supported calendar range.' }
   }
 
-  const dayOffset = operation === 'add' ? Math.round(days) : -Math.round(days)
-  date.setDate(date.getDate() + dayOffset)
-
-  const resultYear = date.getFullYear()
-  const resultMonth = String(date.getMonth() + 1).padStart(2, '0')
-  const resultDay = String(date.getDate()).padStart(2, '0')
-  const resultDateISO = `${resultYear}-${resultMonth}-${resultDay}`
-
-  const formattedDate = date.toLocaleDateString('en-IN', {
+  const resultDateISO = formatIsoDateParts(resultParts)
+  const formattedDate = partsToLocalNoonDate(resultParts).toLocaleDateString('en-IN', {
     day: 'numeric',
     month: 'long',
     year: 'numeric',
   })
-
-  const weekday = WEEKDAYS[date.getDay()]
+  const weekday = getWeekdayName(resultParts)
 
   return {
     success: true,
     data: {
       startDate: startDateStr,
-      days: Math.round(days),
+      days: roundedDays,
       operation,
       resultDateISO,
       formattedDate,

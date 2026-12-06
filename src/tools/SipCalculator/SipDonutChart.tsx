@@ -25,9 +25,9 @@ export const SipDonutChart: React.FC<SipDonutChartProps> = ({
   const center = size / 2
   const circumference = 2 * Math.PI * radius
 
-  // Percentage segments
-  const safeInvestedPct = Math.max(0, Math.min(100, investedPercentage))
-  const safeReturnsPct = Math.max(0, Math.min(100, returnsPercentage))
+  // Percentage segments (defensively guarded against NaN / Infinity)
+  const safeInvestedPct = Number.isFinite(investedPercentage) ? Math.max(0, Math.min(100, investedPercentage)) : 0
+  const safeReturnsPct = Number.isFinite(returnsPercentage) ? Math.max(0, Math.min(100, returnsPercentage)) : 0
 
   const investedDash = (safeInvestedPct / 100) * circumference
   const returnsDash = (safeReturnsPct / 100) * circumference

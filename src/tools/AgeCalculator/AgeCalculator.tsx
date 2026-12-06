@@ -18,6 +18,7 @@ export const AgeCalculator: React.FC = () => {
   const [targetDate, setTargetDate] = useState<string>(getTodayStr())
 
   const ageResult = useMemo(() => {
+    if (!dob.trim()) return null
     return calculateAge(dob, targetDate)
   }, [dob, targetDate])
 
@@ -90,7 +91,7 @@ export const AgeCalculator: React.FC = () => {
       </div>
 
       {/* Results Section */}
-      {ageResult.success && ageResult.data ? (
+      {ageResult?.success && ageResult.data ? (
         <div className="space-y-6 pt-2 animate-result-in">
           {/* Primary Age Display */}
           <div className="rounded-2xl bg-gradient-to-br from-blue-50/90 via-slate-50 to-blue-50/40 dark:from-blue-950/30 dark:via-[#0B1020]/40 dark:to-blue-950/20 border border-blue-100 dark:border-blue-900/40 p-6 sm:p-8 text-center">
@@ -187,7 +188,7 @@ export const AgeCalculator: React.FC = () => {
             </div>
           </div>
         </div>
-      ) : ageResult.error ? (
+      ) : ageResult?.error ? (
         <div className="rounded-xl border border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/50 p-4 flex items-center gap-3 text-rose-800 dark:text-rose-300">
           <AlertCircle className="h-5 w-5 text-rose-600 dark:text-rose-400 shrink-0" />
           <p className="text-sm font-medium">{ageResult.error}</p>

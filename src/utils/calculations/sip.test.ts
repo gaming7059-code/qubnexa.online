@@ -98,4 +98,27 @@ describe('SIP Calculator Engine', () => {
     assert.strictEqual(formatINR(600000), '₹6,00,000')
     assert.strictEqual(formatINR(5000), '₹5,000')
   })
+
+  it('should enforce min/max bounds, integer tenure, Infinity/overflow, and exact 100% split', () => {
+    // Reject monthly < minMonthly (100) and > maxMonthly (1,000,000)
+    assert.strictEqual(calculateSIP(99, 12, 10).success, false)
+    assert.strictEqual(calculateSIP(1000001, 12, 10).success, false)
+    assert.strictEqual(calculateSIP(1e305, 12, 10).success, false)
+    assert.strictEqual(calculateSIP(Infinity, 12, 10).success, false)
+    assert.strictEqual(calculateSIP(5000, Infinity, 10).success, false)
+    assert.strictEqual(calculateSIP(5000, 12, 1.4).success, false)
+
+    // Verify 100% chart percentage sum invariant
+    for (const [m, r, y] of [
+      [5000, 0, 10],
+      [7500, 12.5, 15],
+      [100000, 50, 40],
+    ] as const) {
+      const res = calculateSIP(m, r, y)
+      assert.strictEqual(res.success, true)
+      const d = res.data!
+      assert.strictEqual(Number((d.investedPercentage + d.returnsPercentage).toFixed(1)), 100.0)
+      assert.ok(Number.isFinite(d.maturityValue))
+    }
+  })
 })

@@ -13,28 +13,24 @@ import {
   RefreshCw,
   BarChart3,
   HelpCircle,
+  AlertTriangle,
 } from 'lucide-react'
 import { buildCsvContent, downloadCsvBlob, toCsvNumber } from '../../utils/securitySanitizers'
+import {
+  TRACKER_CURRENCIES,
+  analyzeCompetitorMarket,
+  calculatePriceChange,
+  computeCompetitorBenchmark,
+  filterAndSortPriceEntries,
+  formatChangePercentLabel,
+  getTrackerCurrencySymbol,
+  parseStoredPricingEntries,
+  validateNewPriceEntry,
+  type PriceEntry,
+  type PricingSortMode,
+} from '../../utils/calculations/competitorPricing'
 
-export interface PriceEntry {
-  id: string
-  competitor: string
-  product: string
-  currentPrice: number
-  previousPrice: number
-  currency: string
-  notes: string
-  lastChecked: string
-}
-
-const DEFAULT_CURRENCIES = [
-  { code: 'USD', symbol: '$' },
-  { code: 'EUR', symbol: '€' },
-  { code: 'GBP', symbol: '£' },
-  { code: 'INR', symbol: '₹' },
-  { code: 'CAD', symbol: 'CA$' },
-  { code: 'AUD', symbol: 'A$' },
-]
+export type { PriceEntry }
 
 const SAMPLE_ENTRIES: PriceEntry[] = [
   {
@@ -83,11 +79,10 @@ export const CompetitorPricingTracker: React.FC = () => {
   const [entries, setEntries] = useState<PriceEntry[]>(() => {
     try {
       const saved = localStorage.getItem('qubnexa_pricing_tracker')
-      if (saved) return JSON.parse(saved)
+      return parseStoredPricingEntries(saved, SAMPLE_ENTRIES)
     } catch {
-      // Fallback
+      return SAMPLE_ENTRIES
     }
-    return SAMPLE_ENTRIES
   })
 
   useEffect(() => {
@@ -111,44 +106,33 @@ export const CompetitorPricingTracker: React.FC = () => {
   // Filter & Search State
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedCurrency, setSelectedCurrency] = useState('ALL')
-  const [sortBy, setSortBy] = useState<'price-asc' | 'price-desc' | 'change' | 'recent'>('recent')
+  const [sortBy, setSortBy] = useState<PricingSortMode>('recent')
 
   // My Price Benchmark State
   const [myPrice, setMyPrice] = useState<string>('45')
 
-  const currencySymbol = useMemo(() => {
-    return DEFAULT_CURRENCIES.find((c) => c.code === currency)?.symbol || '$'
-  }, [currency])
+  const currencySymbol = useMemo(() => getTrackerCurrencySymbol(currency), [currency])
 
   const handleAddEntry = (e: React.FormEvent) => {
     e.preventDefault()
-    const cleanComp = competitor.trim()
-    const cleanProd = product.trim()
-    const numCurr = parseFloat(currentPrice)
-    const numPrev = previousPrice.trim() !== '' ? parseFloat(previousPrice) : numCurr
+    const validation = validateNewPriceEntry({
+      competitor,
+      product,
+      currentPrice,
+      previousPrice,
+      currency,
+      notes,
+    })
 
-    if (!cleanComp) {
-      setFormError('Please enter a competitor or company name.')
-      return
-    }
-    if (!cleanProd) {
-      setFormError('Please enter the product or tier name.')
-      return
-    }
-    if (isNaN(numCurr) || numCurr < 0) {
-      setFormError('Please enter a valid positive current price.')
+    if (!validation.success) {
+      setFormError(validation.error)
       return
     }
 
     setFormError(null)
     const newEntry: PriceEntry = {
       id: `price-${Date.now()}`,
-      competitor: cleanComp,
-      product: cleanProd,
-      currentPrice: numCurr,
-      previousPrice: isNaN(numPrev) ? numCurr : numPrev,
-      currency,
-      notes: notes.trim(),
+      ...validation.data,
       lastChecked: new Date().toISOString().split('T')[0],
     }
 
@@ -175,84 +159,41 @@ export const CompetitorPricingTracker: React.FC = () => {
   }
 
   // Filtered & Sorted Entries
-  const filteredEntries = useMemo(() => {
-    return entries
-      .filter((item) => {
-        const matchesSearch =
-          item.competitor.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          item.product.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          item.notes.toLowerCase().includes(searchQuery.toLowerCase())
-        const matchesCurr = selectedCurrency === 'ALL' || item.currency === selectedCurrency
-        return matchesSearch && matchesCurr
-      })
-      .sort((a, b) => {
-        if (sortBy === 'price-asc') return a.currentPrice - b.currentPrice
-        if (sortBy === 'price-desc') return b.currentPrice - a.currentPrice
-        if (sortBy === 'change') {
-          const changeA = a.currentPrice - a.previousPrice
-          const changeB = b.currentPrice - b.previousPrice
-          return changeA - changeB
-        }
-        return new Date(b.lastChecked).getTime() - new Date(a.lastChecked).getTime()
-      })
-  }, [entries, searchQuery, selectedCurrency, sortBy])
+  const {
+    entries: filteredEntries,
+    isMixedCurrency,
+    effectiveSort,
+  } = useMemo(
+    () => filterAndSortPriceEntries(entries, searchQuery, selectedCurrency, sortBy),
+    [entries, searchQuery, selectedCurrency, sortBy],
+  )
 
   // Metrics
-  const stats = useMemo(() => {
-    if (filteredEntries.length === 0) {
-      return { count: 0, min: 0, max: 0, avg: 0, spread: 0, lowestCompetitor: 'None' }
-    }
-    const prices = filteredEntries.map((e) => e.currentPrice)
-    const min = Math.min(...prices)
-    const max = Math.max(...prices)
-    const sum = prices.reduce((a, b) => a + b, 0)
-    const avg = sum / prices.length
-    const lowestItem = filteredEntries.find((e) => e.currentPrice === min)
-
-    return {
-      count: filteredEntries.length,
-      min,
-      max,
-      avg,
-      spread: max - min,
-      lowestCompetitor: lowestItem ? `${lowestItem.competitor} (${lowestItem.currency} ${min})` : 'None',
-    }
-  }, [filteredEntries])
+  const stats = useMemo(
+    () => analyzeCompetitorMarket(filteredEntries, selectedCurrency),
+    [filteredEntries, selectedCurrency],
+  )
 
   // My Price Positioning Analysis
-  const myBenchmark = useMemo(() => {
-    const val = parseFloat(myPrice)
-    if (isNaN(val) || val <= 0 || stats.count === 0) return null
-    const diffFromAvg = val - stats.avg
-    const pctFromAvg = (diffFromAvg / stats.avg) * 100
-    const cheaperThanCount = filteredEntries.filter((e) => val < e.currentPrice).length
-    const rank = filteredEntries.filter((e) => e.currentPrice < val).length + 1
-
-    return {
-      price: val,
-      diffFromAvg,
-      pctFromAvg,
-      cheaperThanCount,
-      rank,
-      total: stats.count + 1,
-    }
-  }, [myPrice, stats, filteredEntries])
+  const myBenchmark = useMemo(
+    () => computeCompetitorBenchmark(myPrice, filteredEntries, stats),
+    [myPrice, filteredEntries, stats],
+  )
 
   // Export CSV (formula-safe Blob download)
   const handleExportCSV = () => {
     if (filteredEntries.length === 0) return
     const headers = ['Competitor', 'Product', 'Current Price', 'Previous Price', 'Currency', 'Difference', '% Change', 'Last Checked', 'Notes']
     const rows = filteredEntries.map((e) => {
-      const diff = e.currentPrice - e.previousPrice
-      const pct = e.previousPrice > 0 ? ((diff / e.previousPrice) * 100).toFixed(1) : '0.0'
+      const change = calculatePriceChange(e.currentPrice, e.previousPrice)
       return [
         e.competitor,
         e.product,
         toCsvNumber(e.currentPrice),
         toCsvNumber(e.previousPrice),
         e.currency,
-        toCsvNumber(diff),
-        `${pct}%`,
+        toCsvNumber(change.diff),
+        formatChangePercentLabel(change),
         e.lastChecked,
         e.notes,
       ]
@@ -266,11 +207,20 @@ export const CompetitorPricingTracker: React.FC = () => {
   const handleCopySummary = () => {
     if (filteredEntries.length === 0) return
     let text = `QUBNEXA Competitor Pricing Summary (${new Date().toLocaleDateString()})\n`
-    text += `Total Tracked: ${stats.count} | Avg Price: ${stats.avg.toFixed(2)} | Min: ${stats.min.toFixed(2)} | Max: ${stats.max.toFixed(2)}\n\n`
+    if (stats.canAggregate && stats.avg !== null && stats.min !== null && stats.max !== null) {
+      text += `Total Tracked: ${stats.count} (${stats.currencyCode}) | Avg: ${stats.currencySymbol}${stats.avg.toFixed(2)} | Min: ${stats.currencySymbol}${stats.min.toFixed(2)} | Max: ${stats.currencySymbol}${stats.max.toFixed(2)}\n\n`
+    } else {
+      text += `Total Tracked: ${stats.count} | Mixed currencies (${stats.currenciesPresent.join(', ')}) — filter to 1 currency for aggregate statistics\n\n`
+    }
     filteredEntries.forEach((e) => {
-      const diff = e.currentPrice - e.previousPrice
-      const pct = e.previousPrice > 0 ? ((diff / e.previousPrice) * 100).toFixed(1) : '0'
-      const changeStr = diff === 0 ? 'Unchanged' : diff < 0 ? `Dropped ${Math.abs(diff).toFixed(2)} (${pct}%)` : `Increased +${diff.toFixed(2)} (+${pct}%)`
+      const change = calculatePriceChange(e.currentPrice, e.previousPrice)
+      const pctLabel = formatChangePercentLabel(change)
+      const changeStr =
+        change.diff === 0
+          ? 'Unchanged'
+          : change.diff < 0
+          ? `Dropped ${Math.abs(change.diff).toFixed(2)} (${pctLabel})`
+          : `Increased +${change.diff.toFixed(2)} (${pctLabel})`
       text += `• ${e.competitor} — ${e.product}: ${e.currency} ${e.currentPrice.toFixed(2)} (${changeStr})\n`
     })
 
@@ -295,15 +245,25 @@ export const CompetitorPricingTracker: React.FC = () => {
         <div className="xw-panel p-4 flex flex-col justify-between">
           <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Average Price</span>
           <div className="text-2xl font-bold text-blue-600 dark:text-cyan-400 mt-1">
-            {stats.count > 0 ? stats.avg.toFixed(2) : '0.00'}
+            {stats.canAggregate && stats.avg !== null
+              ? `${stats.currencySymbol}${stats.avg.toFixed(2)}`
+              : stats.isMixedCurrency
+              ? 'Mixed'
+              : '—'}
           </div>
-          <span className="text-[11px] text-slate-400 mt-1">Market baseline</span>
+          <span className="text-[11px] text-slate-400 mt-1">
+            {stats.isMixedCurrency ? 'Filter to 1 currency' : 'Market baseline'}
+          </span>
         </div>
 
         <div className="xw-panel p-4 flex flex-col justify-between">
           <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Lowest Price</span>
           <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 mt-1">
-            {stats.count > 0 ? stats.min.toFixed(2) : '0.00'}
+            {stats.canAggregate && stats.min !== null
+              ? `${stats.currencySymbol}${stats.min.toFixed(2)}`
+              : stats.isMixedCurrency
+              ? 'Mixed'
+              : '—'}
           </div>
           <span className="text-[11px] text-emerald-600/80 dark:text-emerald-400/80 truncate mt-1" title={stats.lowestCompetitor}>
             {stats.lowestCompetitor}
@@ -313,11 +273,29 @@ export const CompetitorPricingTracker: React.FC = () => {
         <div className="xw-panel p-4 flex flex-col justify-between">
           <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Price Spread</span>
           <div className="text-2xl font-bold text-purple-600 dark:text-purple-400 mt-1">
-            {stats.count > 0 ? stats.spread.toFixed(2) : '0.00'}
+            {stats.canAggregate && stats.spread !== null
+              ? `${stats.currencySymbol}${stats.spread.toFixed(2)}`
+              : stats.isMixedCurrency
+              ? 'Mixed'
+              : '—'}
           </div>
-          <span className="text-[11px] text-slate-400 mt-1">High/Low gap</span>
+          <span className="text-[11px] text-slate-400 mt-1">
+            {stats.isMixedCurrency ? 'Disabled across currencies' : 'High/Low gap'}
+          </span>
         </div>
       </div>
+
+      {stats.isMixedCurrency && (
+        <div
+          role="status"
+          className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/80 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-2"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span>
+            Mixed currencies detected ({stats.currenciesPresent.join(', ')}). Cross-currency averages, spread, price sorting, and market benchmarking are disabled until you filter to a single currency.
+          </span>
+        </div>
+      )}
 
       {/* 2. Position Benchmark Analyzer */}
       <div className="xw-panel p-4 sm:p-5 bg-gradient-to-r from-blue-50/50 via-white to-indigo-50/50 dark:from-[#050814] dark:via-[#090D20] dark:to-[#050814] border border-blue-200/80 dark:border-blue-900/50">
@@ -328,16 +306,20 @@ export const CompetitorPricingTracker: React.FC = () => {
               <h3 className="font-bold text-sm text-slate-900 dark:text-white">Your Competitive Market Position</h3>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Enter your own offering price to evaluate how you compare against tracked competitors.
+              {stats.isMixedCurrency
+                ? 'Select a specific currency filter below to benchmark your price accurately.'
+                : `Enter your own offering price${stats.currencyCode ? ` (${stats.currencyCode})` : ''} to evaluate how you compare against tracked competitors.`}
             </p>
           </div>
 
           <div className="flex items-center gap-2">
             <label htmlFor="my-price-input" className="text-xs font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">
-              My Price:
+              My Price{stats.currencyCode ? ` (${stats.currencyCode})` : ''}:
             </label>
-            <div className="relative w-28">
-              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs">$</span>
+            <div className="relative w-32">
+              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs">
+                {stats.currencySymbol || currencySymbol}
+              </span>
               <input
                 id="my-price-input"
                 type="number"
@@ -345,7 +327,8 @@ export const CompetitorPricingTracker: React.FC = () => {
                 step="0.01"
                 value={myPrice}
                 onChange={(e) => setMyPrice(e.target.value)}
-                className="xw-input pl-6 py-1.5 text-xs font-mono font-bold"
+                disabled={stats.isMixedCurrency}
+                className="xw-input pl-7 py-1.5 text-xs font-mono font-bold disabled:opacity-50"
                 aria-label="My Product Price"
                 placeholder="49.00"
               />
@@ -367,8 +350,12 @@ export const CompetitorPricingTracker: React.FC = () => {
                 }`}
               >
                 {myBenchmark.diffFromAvg < 0 ? '-' : '+'}
-                {Math.abs(myBenchmark.diffFromAvg).toFixed(2)} ({Math.abs(myBenchmark.pctFromAvg).toFixed(1)}%{' '}
-                {myBenchmark.diffFromAvg < 0 ? 'lower' : 'higher'})
+                {myBenchmark.currencySymbol}
+                {Math.abs(myBenchmark.diffFromAvg).toFixed(2)} (
+                {myBenchmark.pctFromAvg === null
+                  ? 'N/A'
+                  : `${Math.abs(myBenchmark.pctFromAvg).toFixed(1)}% ${myBenchmark.diffFromAvg < 0 ? 'lower' : 'higher'}`}
+                )
               </span>
             </div>
 
@@ -482,7 +469,7 @@ export const CompetitorPricingTracker: React.FC = () => {
                 className="xw-input py-1.5 text-xs w-full font-medium"
                 aria-label="Currency"
               >
-                {DEFAULT_CURRENCIES.map((c) => (
+                {TRACKER_CURRENCIES.map((c) => (
                   <option key={c.code} value={c.code}>
                     {c.code} ({c.symbol})
                   </option>
@@ -534,7 +521,7 @@ export const CompetitorPricingTracker: React.FC = () => {
             aria-label="Filter Currency"
           >
             <option value="ALL">All Currencies</option>
-            {DEFAULT_CURRENCIES.map((c) => (
+            {TRACKER_CURRENCIES.map((c) => (
               <option key={c.code} value={c.code}>
                 {c.code}
               </option>
@@ -542,15 +529,21 @@ export const CompetitorPricingTracker: React.FC = () => {
           </select>
 
           <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as any)}
+            value={effectiveSort}
+            onChange={(e) => setSortBy(e.target.value as PricingSortMode)}
             className="xw-input py-1.5 text-xs whitespace-nowrap"
             aria-label="Sort By"
           >
             <option value="recent">Most Recent</option>
-            <option value="price-asc">Price: Low to High</option>
-            <option value="price-desc">Price: High to Low</option>
-            <option value="change">Price Drop First</option>
+            <option value="price-asc" disabled={isMixedCurrency}>
+              {isMixedCurrency ? 'Price: Low to High (1 currency only)' : 'Price: Low to High'}
+            </option>
+            <option value="price-desc" disabled={isMixedCurrency}>
+              {isMixedCurrency ? 'Price: High to Low (1 currency only)' : 'Price: High to Low'}
+            </option>
+            <option value="change" disabled={isMixedCurrency}>
+              {isMixedCurrency ? 'Price Drop First (1 currency only)' : 'Price Drop First'}
+            </option>
           </select>
         </div>
 
@@ -624,8 +617,9 @@ export const CompetitorPricingTracker: React.FC = () => {
                 </tr>
               ) : (
                 filteredEntries.map((item) => {
-                  const diff = item.currentPrice - item.previousPrice
-                  const pct = item.previousPrice > 0 ? (diff / item.previousPrice) * 100 : 0
+                  const change = calculatePriceChange(item.currentPrice, item.previousPrice)
+                  const diff = change.diff
+                  const pctLabel = formatChangePercentLabel(change)
 
                   return (
                     <tr key={item.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition-colors">
@@ -644,12 +638,12 @@ export const CompetitorPricingTracker: React.FC = () => {
                         {diff < 0 ? (
                           <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400 font-mono font-bold text-[11px] bg-emerald-50 dark:bg-emerald-950/60 px-1.5 py-0.5 rounded">
                             <TrendingDown className="h-3 w-3" />
-                            {diff.toFixed(2)} ({pct.toFixed(1)}%)
+                            {diff.toFixed(2)} ({pctLabel})
                           </span>
                         ) : diff > 0 ? (
                           <span className="inline-flex items-center gap-0.5 text-red-600 dark:text-red-400 font-mono font-bold text-[11px] bg-red-50 dark:bg-red-950/60 px-1.5 py-0.5 rounded">
                             <TrendingUp className="h-3 w-3" />
-                            +{diff.toFixed(2)} (+{pct.toFixed(1)}%)
+                            +{diff.toFixed(2)} ({pctLabel})
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-0.5 text-slate-400 font-mono text-[11px]">

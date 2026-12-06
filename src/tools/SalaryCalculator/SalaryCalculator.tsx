@@ -20,15 +20,17 @@ export const SalaryCalculator: React.FC = () => {
     { label: '₹25 LPA', value: '2500000' },
   ]
 
+  const parseStrictInput = (val: string) => (val.trim() === '' ? NaN : Number(val))
+
   const salaryResult = useMemo(() => {
-    if (!annualCTC) return null
+    if (!annualCTC.trim()) return null
     return calculateSalaryBreakdown({
-      annualCTC: parseFloat(annualCTC) || 0,
-      basicPercent: parseFloat(basicPercent) || 0,
-      hraPercent: parseFloat(hraPercent) || 0,
-      monthlyOtherAllowances: parseFloat(otherAllowances) || 0,
-      employeePFPercent: parseFloat(employeePFPercent) || 0,
-      monthlyProfessionalTax: parseFloat(professionalTax) || 0,
+      annualCTC: parseStrictInput(annualCTC),
+      basicPercent: parseStrictInput(basicPercent),
+      hraPercent: parseStrictInput(hraPercent),
+      monthlyOtherAllowances: parseStrictInput(otherAllowances),
+      employeePFPercent: parseStrictInput(employeePFPercent),
+      monthlyProfessionalTax: parseStrictInput(professionalTax),
     })
   }, [annualCTC, basicPercent, hraPercent, otherAllowances, employeePFPercent, professionalTax])
 
@@ -207,17 +209,31 @@ export const SalaryCalculator: React.FC = () => {
           {/* Take-Home Pay Hero Card */}
           <div className="rounded-2xl bg-gradient-to-br from-emerald-50/90 via-slate-50 to-blue-50/40 dark:from-emerald-950/25 dark:via-[#0B1020]/40 dark:to-blue-950/20 border border-emerald-200 dark:border-emerald-900/40 p-6 sm:p-8">
             <span className="text-xs font-semibold uppercase tracking-wider text-emerald-800 dark:text-emerald-400">
-              Estimated Monthly In-Hand / Take-Home Pay
+              Estimated Monthly In-Hand / Take-Home Pay (Pre-TDS)
             </span>
             <div className="mt-1 text-3xl sm:text-5xl font-black text-emerald-950 dark:text-emerald-200 tracking-tight">
               {formatINR(salaryResult.data.estimatedMonthlyTakeHome, { showDecimals: true })}
             </div>
             <div className="mt-2 text-xs sm:text-sm text-slate-600 dark:text-slate-400 flex flex-wrap items-center gap-3">
-              <span>Estimated Annual Take-Home: <strong>{formatINR(salaryResult.data.estimatedAnnualTakeHome, { showDecimals: true })}</strong></span>
+              <span>Estimated Annual Take-Home (Pre-TDS): <strong>{formatINR(salaryResult.data.estimatedAnnualTakeHome, { showDecimals: true })}</strong></span>
               <span>•</span>
               <span>Monthly Gross: {formatINR(salaryResult.data.monthlyGrossSalary, { showDecimals: true })}</span>
             </div>
           </div>
+
+          {salaryResult.data.exceedsCTC && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-xl border border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/40 p-4 text-xs text-amber-900 dark:text-amber-200 leading-relaxed"
+            >
+              <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <p>
+                <strong>Gross Exceeds CTC:</strong> Your computed Annual Gross Salary (
+                {formatINR(salaryResult.data.annualGrossSalary, { showDecimals: true })}) exceeds the entered Annual CTC (
+                {formatINR(Number(annualCTC), { showDecimals: true })}). Adjust Basic %, HRA %, or Other Allowances so components fit within CTC.
+              </p>
+            </div>
+          )}
 
           {/* Breakdown Table */}
           <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1020]">
@@ -279,7 +295,7 @@ export const SalaryCalculator: React.FC = () => {
 
                 {/* Net Take-Home */}
                 <tr className="bg-emerald-100/60 dark:bg-emerald-950/50 font-bold text-emerald-950 dark:text-emerald-200 text-sm sm:text-base">
-                  <td className="px-4 py-3">Estimated Net Take-Home Pay</td>
+                  <td className="px-4 py-3">Estimated Net Take-Home Pay (Pre-TDS)</td>
                   <td className="px-4 py-3 text-right">{formatINR(salaryResult.data.estimatedMonthlyTakeHome, { showDecimals: true })}</td>
                   <td className="px-4 py-3 text-right">{formatINR(salaryResult.data.estimatedAnnualTakeHome, { showDecimals: true })}</td>
                 </tr>

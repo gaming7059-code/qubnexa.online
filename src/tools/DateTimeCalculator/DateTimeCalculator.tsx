@@ -218,7 +218,7 @@ export const DateTimeCalculator: React.FC = () => {
 
           {/* Results Column */}
           <div className="lg:col-span-6 space-y-6">
-            {diffResult && (
+            {diffResult ? (
               <div className="rounded-2xl border border-blue-200 dark:border-blue-900/60 bg-white dark:bg-[#0B1020] p-6 sm:p-7 shadow-sm space-y-5">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
@@ -288,6 +288,11 @@ export const DateTimeCalculator: React.FC = () => {
                     </div>
                   </div>
                 </div>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/60 dark:bg-rose-950/30 p-6 text-sm text-rose-700 dark:text-rose-300 flex items-center gap-2.5">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>Please enter valid start and end dates within 10,000 years (YYYY-MM-DD).</span>
               </div>
             )}
           </div>
@@ -371,7 +376,7 @@ export const DateTimeCalculator: React.FC = () => {
                       min="1"
                       max="10000"
                       value={addAmount}
-                      onChange={(e) => setAddAmount(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                      onChange={(e) => setAddAmount(Math.min(10000, Math.max(1, parseInt(e.target.value, 10) || 1)))}
                       className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#050814] px-3.5 py-2.5 text-sm font-semibold text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
                     />
                   </div>
@@ -412,7 +417,7 @@ export const DateTimeCalculator: React.FC = () => {
 
           {/* Result Column */}
           <div className="lg:col-span-6 space-y-6">
-            {addResult && (
+            {addResult ? (
               <div className="rounded-2xl border border-blue-200 dark:border-blue-900/60 bg-white dark:bg-[#0B1020] p-6 sm:p-8 shadow-sm space-y-6">
                 <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   Target Resulting Date
@@ -445,6 +450,11 @@ export const DateTimeCalculator: React.FC = () => {
                     </div>
                   </div>
                 </div>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/60 dark:bg-rose-950/30 p-6 text-sm text-rose-700 dark:text-rose-300 flex items-center gap-2.5">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>Please enter a valid base date (YYYY-MM-DD) and quantity.</span>
               </div>
             )}
           </div>
@@ -499,7 +509,7 @@ export const DateTimeCalculator: React.FC = () => {
           </div>
 
           {/* Live Countdown Display */}
-          {countdownResult && (
+          {countdownResult ? (
             <div className="p-6 sm:p-8 rounded-2xl bg-gradient-to-tr from-purple-50/70 via-indigo-50/50 to-blue-50/70 dark:from-purple-950/40 dark:via-indigo-950/30 dark:to-blue-950/40 border border-purple-200 dark:border-purple-900/50 text-center space-y-6">
               <span className="inline-block text-xs font-bold uppercase tracking-wider text-purple-700 dark:text-purple-300 px-3 py-1 rounded-full bg-purple-100 dark:bg-purple-950/80">
                 {countdownResult.isPast ? 'Milestone Date Has Passed' : `Time Remaining Until ${countdownResult.formattedTarget}`}
@@ -541,6 +551,11 @@ export const DateTimeCalculator: React.FC = () => {
                   Includes approximately <span className="font-bold text-slate-900 dark:text-white">{countdownResult.workingDaysLeft} Monday–Friday business days</span> remaining.
                 </div>
               )}
+            </div>
+          ) : (
+            <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/60 dark:bg-rose-950/30 p-6 text-sm text-rose-700 dark:text-rose-300 flex items-center gap-2.5">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>Please choose a valid target date (YYYY-MM-DD).</span>
             </div>
           )}
         </div>
@@ -597,7 +612,7 @@ export const DateTimeCalculator: React.FC = () => {
           </div>
 
           <div className="lg:col-span-6 space-y-6">
-            {workResult && (
+            {workResult ? (
               <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-[#0B1020] p-6 sm:p-7 shadow-sm space-y-5">
                 <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
                   Business Timeline Analysis
@@ -630,6 +645,11 @@ export const DateTimeCalculator: React.FC = () => {
                     </div>
                   </div>
                 </div>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/60 dark:bg-rose-950/30 p-6 text-sm text-rose-700 dark:text-rose-300 flex items-center gap-2.5">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>Please enter valid project start and target dates within 10,000 years (YYYY-MM-DD).</span>
               </div>
             )}
           </div>

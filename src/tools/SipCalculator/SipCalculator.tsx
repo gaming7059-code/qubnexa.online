@@ -79,10 +79,11 @@ export const SipCalculator: React.FC = () => {
   const [tenureYears, setTenureYears] = useState<string>('10')
   const [showFullTable, setShowFullTable] = useState<boolean>(false)
 
-  // Parse numbers safely
-  const parsedMonthly = parseFloat(monthlyAmount)
-  const parsedRate = parseFloat(expectedRate)
-  const parsedYears = parseFloat(tenureYears)
+  // Parse numbers strictly (reject empty or partial non-numeric text cleanly)
+  const parseStrictInput = (val: string) => (val.trim() === '' ? NaN : Number(val))
+  const parsedMonthly = parseStrictInput(monthlyAmount)
+  const parsedRate = parseStrictInput(expectedRate)
+  const parsedYears = parseStrictInput(tenureYears)
 
   // Compute SIP result
   const sipResult: SipResult = useMemo(() => {
