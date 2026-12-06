@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   AlertCircle,
@@ -25,6 +25,29 @@ type ContactFormErrors = Partial<Record<keyof ContactFormValues, string>>
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 const OFFICIAL_EMAIL = 'qubnexa.official@gmail.com'
+const TURNSTILE_SITE_KEY = (import.meta.env.VITE_TURNSTILE_SITE_KEY || '').trim()
+
+interface TurnstileApi {
+  render: (
+    container: HTMLElement,
+    options: {
+      sitekey: string
+      action?: string
+      theme?: 'light' | 'dark' | 'auto'
+      callback?: (token: string) => void
+      'expired-callback'?: () => void
+      'error-callback'?: () => void
+    }
+  ) => string
+  reset: (widgetId?: string) => void
+  remove: (widgetId?: string) => void
+}
+
+declare global {
+  interface Window {
+    turnstile?: TurnstileApi
+  }
+}
 
 function validateContactForm(values: ContactFormValues): ContactFormErrors {
   const errors: ContactFormErrors = {}
@@ -89,8 +112,10 @@ export const ContactPage: React.FC = () => {
     message: '',
     website: '',
   })
-  const [formLoadedAt] = useState<number>(() => Date.now())
+  const [formLoadedAt, setFormLoadedAt] = useState<number>(() => Date.now())
   const [errors, setErrors] = useState<ContactFormErrors>({})
+  const [turnstileToken, setTurnstileToken] = useState<string>('')
+  const [turnstileError, setTurnstileError] = useState<string>('')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [deliveryStatus, setDeliveryStatus] = useState<'idle' | 'success' | 'fallback'>('idle')
   const [statusMessage, setStatusMessage] = useState<string>('')
@@ -101,6 +126,67 @@ export const ContactPage: React.FC = () => {
   const emailRef = useRef<HTMLInputElement>(null)
   const subjectRef = useRef<HTMLInputElement>(null)
   const messageRef = useRef<HTMLTextAreaElement>(null)
+  const turnstileContainerRef = useRef<HTMLDivElement>(null)
+  const turnstileWidgetIdRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!TURNSTILE_SITE_KEY || deliveryStatus !== 'idle') return
+    let cancelled = false
+
+    const renderWidget = () => {
+      if (cancelled || !turnstileContainerRef.current || !window.turnstile || turnstileWidgetIdRef.current) {
+        return
+      }
+      turnstileWidgetIdRef.current = window.turnstile.render(turnstileContainerRef.current, {
+        sitekey: TURNSTILE_SITE_KEY,
+        action: 'contact',
+        theme: 'auto',
+        callback: (token: string) => {
+          setTurnstileToken(token)
+          setTurnstileError('')
+        },
+        'expired-callback': () => {
+          setTurnstileToken('')
+        },
+        'error-callback': () => {
+          setTurnstileToken('')
+          setTurnstileError('Human verification failed to load. Please retry or email us directly.')
+        },
+      })
+    }
+
+    if (window.turnstile) {
+      renderWidget()
+    } else {
+      const existingScript = document.querySelector<HTMLScriptElement>(
+        'script[src*="challenges.cloudflare.com/turnstile"]'
+      )
+      const targetScript = existingScript || document.createElement('script')
+      if (!existingScript) {
+        targetScript.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+        targetScript.async = true
+        targetScript.defer = true
+        document.head.appendChild(targetScript)
+      }
+      targetScript.addEventListener('load', renderWidget)
+      return () => {
+        cancelled = true
+        targetScript.removeEventListener('load', renderWidget)
+        if (turnstileWidgetIdRef.current && window.turnstile) {
+          window.turnstile.remove(turnstileWidgetIdRef.current)
+          turnstileWidgetIdRef.current = null
+        }
+      }
+    }
+
+    return () => {
+      cancelled = true
+      if (turnstileWidgetIdRef.current && window.turnstile) {
+        window.turnstile.remove(turnstileWidgetIdRef.current)
+        turnstileWidgetIdRef.current = null
+      }
+    }
+  }, [deliveryStatus])
 
   const updateField = (field: keyof ContactFormValues, nextValue: string) => {
     setValues((prev) => ({ ...prev, [field]: nextValue }))
@@ -126,7 +212,13 @@ export const ContactPage: React.FC = () => {
       return
     }
 
+    if (TURNSTILE_SITE_KEY && !turnstileToken) {
+      setTurnstileError('Please complete the human verification challenge before sending.')
+      return
+    }
+
     setErrors({})
+    setTurnstileError('')
     setIsSubmitting(true)
     setStatusMessage('')
 
@@ -137,6 +229,7 @@ export const ContactPage: React.FC = () => {
       message: values.message.trim(),
       website: values.website?.trim() || '',
       timestamp: formLoadedAt,
+      turnstileToken,
     }
 
     try {
@@ -150,10 +243,16 @@ export const ContactPage: React.FC = () => {
 
       if (response.ok && data.success) {
         setDeliveryStatus('success')
+        setTurnstileToken('')
         setStatusMessage(
           data.message || `Your message has been sent successfully to ${OFFICIAL_EMAIL}.`
         )
       } else {
+        // Reset single-use Turnstile token cleanly after server check
+        setTurnstileToken('')
+        if (turnstileWidgetIdRef.current && window.turnstile) {
+          window.turnstile.reset(turnstileWidgetIdRef.current)
+        }
         // Honest fallback: backend not configured or returned error
         setDeliveryStatus('fallback')
         setStatusMessage(
@@ -163,6 +262,10 @@ export const ContactPage: React.FC = () => {
         setLocalResult(payload)
       }
     } catch {
+      setTurnstileToken('')
+      if (turnstileWidgetIdRef.current && window.turnstile) {
+        window.turnstile.reset(turnstileWidgetIdRef.current)
+      }
       // Network or environment fallback
       setDeliveryStatus('fallback')
       setStatusMessage(
@@ -243,6 +346,9 @@ export const ContactPage: React.FC = () => {
                 onClick={() => {
                   setDeliveryStatus('idle')
                   setLocalResult(null)
+                  setTurnstileToken('')
+                  setTurnstileError('')
+                  setFormLoadedAt(Date.now())
                   setValues({ name: '', email: '', subject: '', message: '', website: '' })
                 }}
                 className="xw-btn-primary text-xs sm:text-sm"
@@ -319,6 +425,9 @@ export const ContactPage: React.FC = () => {
                   onClick={() => {
                     setDeliveryStatus('idle')
                     setLocalResult(null)
+                    setTurnstileToken('')
+                    setTurnstileError('')
+                    setFormLoadedAt(Date.now())
                     setValues({ name: '', email: '', subject: '', message: '', website: '' })
                   }}
                   className="xw-btn-secondary text-xs sm:text-sm"
@@ -465,6 +574,21 @@ export const ContactPage: React.FC = () => {
                   </p>
                 )}
               </div>
+
+              {TURNSTILE_SITE_KEY ? (
+                <div className="space-y-2">
+                  <div ref={turnstileContainerRef} className="min-h-[65px]" />
+                  {turnstileError && (
+                    <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                      {turnstileError}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Server-side bot verification activates automatically when Turnstile keys are configured in Cloudflare Pages.
+                </p>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                 <span className="text-xs text-slate-500 dark:text-slate-400">

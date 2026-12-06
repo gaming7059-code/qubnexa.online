@@ -21,6 +21,7 @@ import {
   type NeuralLanguage,
   type NeuralProgressInfo,
 } from '../../../utils/neuralSpeechService'
+import { revokeSpeechAudioUrl } from '../../../utils/wavAudioGenerator'
 
 export class LocalNeuralTTSProvider implements TTSProvider {
   readonly id = 'local-neural' as const
@@ -30,6 +31,8 @@ export class LocalNeuralTTSProvider implements TTSProvider {
   readonly requiresNetwork = false // Offline once model weights are cached
 
   private currentAudio: HTMLAudioElement | null = null
+  private activeObjectUrl: string | null = null
+  private activeRunId = 0
 
   async isAvailable(): Promise<boolean> {
     return isNeuralTtsSupported()
@@ -96,11 +99,13 @@ export class LocalNeuralTTSProvider implements TTSProvider {
   ): Promise<void> {
     try {
       this.stop()
+      const runId = ++this.activeRunId
       callbacks.onStart?.()
 
       const targetLang = this.resolveTargetLanguage(text, options.voiceId)
 
       const result = await generateNeuralSpeech(text, targetLang, (p: NeuralProgressInfo) => {
+        if (runId !== this.activeRunId) return
         callbacks.onProgress?.({
           activeSentenceIndex: 0,
           totalSentences: 1,
@@ -109,23 +114,34 @@ export class LocalNeuralTTSProvider implements TTSProvider {
         })
       })
 
+      if (runId !== this.activeRunId) {
+        revokeSpeechAudioUrl(result.url)
+        return
+      }
+
       const audio = new Audio(result.url)
       this.currentAudio = audio
+      this.activeObjectUrl = result.url
       audio.playbackRate = options.rate
       audio.volume = options.volume
 
       audio.onended = () => {
+        revokeSpeechAudioUrl(result.url)
+        if (this.activeObjectUrl === result.url) this.activeObjectUrl = null
         this.currentAudio = null
         callbacks.onEnd?.()
       }
 
       audio.onerror = () => {
+        revokeSpeechAudioUrl(result.url)
+        if (this.activeObjectUrl === result.url) this.activeObjectUrl = null
         this.currentAudio = null
         callbacks.onError?.(new Error('Local neural audio playback failed.'))
       }
 
       await audio.play()
     } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
       const error = err instanceof Error ? err : new Error(String(err))
       callbacks.onError?.(error)
     }
@@ -139,15 +155,23 @@ export class LocalNeuralTTSProvider implements TTSProvider {
 
   resume(): void {
     if (this.currentAudio && this.currentAudio.paused) {
-      this.currentAudio.play()
+      this.currentAudio.play().catch(console.error)
     }
   }
 
   stop(): void {
+    this.activeRunId += 1
     if (this.currentAudio) {
+      this.currentAudio.onended = null
+      this.currentAudio.onerror = null
       this.currentAudio.pause()
       this.currentAudio.currentTime = 0
+      this.currentAudio.removeAttribute('src')
       this.currentAudio = null
+    }
+    if (this.activeObjectUrl) {
+      revokeSpeechAudioUrl(this.activeObjectUrl)
+      this.activeObjectUrl = null
     }
   }
 
@@ -172,10 +196,24 @@ export class LocalNeuralTTSProvider implements TTSProvider {
   async downloadAudio(
     text: string,
     options: TTSPlaybackOptions,
-    onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void
+    onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void,
+    signal?: AbortSignal
   ): Promise<GeneratedAudioOutput> {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    const runId = this.activeRunId
     const targetLang = this.resolveTargetLanguage(text, options.voiceId)
-    const result = await generateNeuralSpeech(text, targetLang, onProgress)
+    const result = await generateNeuralSpeech(text, targetLang, (p) => {
+      if (!signal?.aborted && runId === this.activeRunId) {
+        onProgress?.(p)
+      }
+    })
+
+    if (signal?.aborted || runId !== this.activeRunId) {
+      revokeSpeechAudioUrl(result.url)
+      throw new DOMException('Aborted', 'AbortError')
+    }
 
     return {
       blob: result.blob,

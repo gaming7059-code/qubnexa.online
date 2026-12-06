@@ -46,6 +46,27 @@ declare global {
   }
 }
 
+const MAX_AUDIO_FILE_BYTES = 100 * 1024 * 1024
+const AUDIO_EXT_RE = /\.(mp3|wav|m4a|ogg|webm|aac|flac)$/i
+const MAX_SRT_DEFAULT_DURATION_SEC = 4
+
+function parseInlineTimestampSeconds(line: string): { startSec: number | null; text: string } {
+  const m = line.match(/^\s*\[(?:(\d+):)?(\d{1,2}):(\d{2})\]\s*(.*)$/)
+  if (!m) {
+    return {
+      startSec: null,
+      text: line.replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/g, '').trim(),
+    }
+  }
+  const h = m[1] ? parseInt(m[1], 10) : 0
+  const min = parseInt(m[2], 10)
+  const sec = parseInt(m[3], 10)
+  return {
+    startSec: h * 3600 + min * 60 + sec,
+    text: m[4].replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/g, '').trim(),
+  }
+}
+
 export const AudioTranscriber: React.FC = () => {
   const navigate = useNavigate()
   const [transcript, setTranscript] = useState<string>('')
@@ -56,27 +77,41 @@ export const AudioTranscriber: React.FC = () => {
 
   // Audio file reference player
   const [audioUrl, setAudioUrl] = useState<string | null>(null)
+  const audioUrlRef = useRef<string | null>(null)
   const [audioFileName, setAudioFileName] = useState<string>('')
   const [audioPlaybackRate, setAudioPlaybackRate] = useState<number>(1.0)
   const audioRef = useRef<HTMLAudioElement | null>(null)
 
   const recognitionRef = useRef<IWindowSpeechRecognition | null>(null)
+  const recognitionBusyRef = useRef(false)
   const isSpeechRecSupported = typeof window !== 'undefined' && ('SpeechRecognition' in window || 'webkitSpeechRecognition' in window)
 
-  // Clean up audio URL on unmount
+  useEffect(() => {
+    audioUrlRef.current = audioUrl
+  }, [audioUrl])
+
+  // Clean up audio URL and active dictation only on unmount
   useEffect(() => {
     return () => {
-      if (audioUrl) {
-        URL.revokeObjectURL(audioUrl)
+      recognitionBusyRef.current = false
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current)
+        audioUrlRef.current = null
       }
       if (recognitionRef.current) {
+        recognitionRef.current.onstart = null
+        recognitionRef.current.onend = null
+        recognitionRef.current.onerror = null
+        recognitionRef.current.onresult = null
         recognitionRef.current.abort()
+        recognitionRef.current = null
       }
     }
-  }, [audioUrl])
+  }, [])
 
   // Initialize Speech Recognition
   const startListening = () => {
+    if (recognitionBusyRef.current || isListening) return
     setErrorMessage(null)
     if (!isSpeechRecSupported) {
       setErrorMessage('Speech Recognition is not supported by your current browser. Please try Google Chrome or Microsoft Edge.')
@@ -87,20 +122,27 @@ export const AudioTranscriber: React.FC = () => {
       const SpeechRecognitionClass = window.SpeechRecognition || window.webkitSpeechRecognition
       if (!SpeechRecognitionClass) return
 
+      recognitionBusyRef.current = true
       const recognition = new SpeechRecognitionClass()
       recognition.continuous = true
       recognition.interimResults = true
       recognition.lang = selectedLanguage
 
       recognition.onstart = () => {
+        recognitionBusyRef.current = true
         setIsListening(true)
       }
 
       recognition.onend = () => {
+        recognitionBusyRef.current = false
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null
+        }
         setIsListening(false)
       }
 
       recognition.onerror = (e) => {
+        recognitionBusyRef.current = false
         setIsListening(false)
         if (e.error === 'not-allowed') {
           setErrorMessage('Microphone access was denied. Please allow microphone permissions in your browser address bar.')
@@ -125,12 +167,14 @@ export const AudioTranscriber: React.FC = () => {
       recognitionRef.current = recognition
       recognition.start()
     } catch {
+      recognitionBusyRef.current = false
       setErrorMessage('Unable to start speech recognition.')
       setIsListening(false)
     }
   }
 
   const stopListening = () => {
+    recognitionBusyRef.current = false
     if (recognitionRef.current) {
       recognitionRef.current.stop()
     }
@@ -148,8 +192,23 @@ export const AudioTranscriber: React.FC = () => {
   // Handle Audio File Upload for manual transcription aid
   const handleAudioUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
 
+    const isSupportedAudio =
+      file.type.startsWith('audio/') ||
+      (file.type === 'video/webm' && /\.webm$/i.test(file.name)) ||
+      (file.type === '' && AUDIO_EXT_RE.test(file.name))
+    if (!isSupportedAudio || file.size <= 0) {
+      setErrorMessage('Please select a valid non-empty audio file (MP3, WAV, M4A, OGG, WEBM, or AAC).')
+      return
+    }
+    if (file.size > MAX_AUDIO_FILE_BYTES) {
+      setErrorMessage('Audio file exceeds the 100 MB browser limit.')
+      return
+    }
+
+    setErrorMessage(null)
     if (audioUrl) {
       URL.revokeObjectURL(audioUrl)
     }
@@ -169,11 +228,15 @@ export const AudioTranscriber: React.FC = () => {
     setTranscript((prev) => `${prev ? `${prev}\n` : ''}${stamp}`)
   }
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     if (!transcript) return
-    navigator.clipboard.writeText(transcript)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+    try {
+      await navigator.clipboard.writeText(transcript)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch {
+      setErrorMessage('Clipboard access was blocked by your browser.')
+    }
   }
 
   const handleClear = () => {
@@ -192,27 +255,37 @@ export const AudioTranscriber: React.FC = () => {
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+    setTimeout(() => URL.revokeObjectURL(url), 1500)
   }
 
-  // Export as basic .srt subtitle
+  // Export as .srt subtitle using genuine inline timestamps when present
   const handleDownloadSrt = () => {
     if (!transcript.trim()) return
-    const lines = transcript.split('\n').filter((l) => l.trim())
-    let srtContent = ''
-    let counter = 1
+    const parsedCues = transcript
+      .split('\n')
+      .map(parseInlineTimestampSeconds)
+      .filter((cue) => cue.text.length > 0)
+    if (parsedCues.length === 0) return
 
-    lines.forEach((line, idx) => {
-      const startSec = idx * 4
-      const endSec = (idx + 1) * 4
-      const fmt = (s: number) => {
-        const h = Math.floor(s / 3600)
-        const m = Math.floor((s % 3600) / 60)
-        const sec = Math.floor(s % 60)
-        return `${h < 10 ? '0' : ''}${h}:${m < 10 ? '0' : ''}${m}:${sec < 10 ? '0' : ''}${sec},000`
-      }
-      srtContent += `${counter}\n${fmt(startSec)} --> ${fmt(endSec)}\n${line.replace(/\[\d+:\d+\]\s*/, '')}\n\n`
-      counter++
+    const fmt = (s: number) => {
+      const safe = Math.max(0, Math.floor(s))
+      const h = Math.floor(safe / 3600)
+      const m = Math.floor((safe % 3600) / 60)
+      const sec = Math.floor(safe % 60)
+      return `${h < 10 ? '0' : ''}${h}:${m < 10 ? '0' : ''}${m}:${sec < 10 ? '0' : ''}${sec},000`
+    }
+
+    let srtContent = ''
+    let prevEndSec = 0
+    parsedCues.forEach((cue, idx) => {
+      const startSec = cue.startSec ?? prevEndSec
+      const nextCueStart = parsedCues[idx + 1]?.startSec
+      const endSec =
+        nextCueStart !== null && nextCueStart !== undefined && nextCueStart > startSec
+          ? nextCueStart
+          : startSec + MAX_SRT_DEFAULT_DURATION_SEC
+      prevEndSec = endSec
+      srtContent += `${idx + 1}\n${fmt(startSec)} --> ${fmt(endSec)}\n${cue.text}\n\n`
     })
 
     const blob = new Blob([srtContent], { type: 'text/plain;charset=utf-8' })
@@ -223,7 +296,7 @@ export const AudioTranscriber: React.FC = () => {
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+    setTimeout(() => URL.revokeObjectURL(url), 1500)
   }
 
   // Send to Text-to-Speech tool
@@ -366,6 +439,14 @@ export const AudioTranscriber: React.FC = () => {
                 ref={audioRef}
                 src={audioUrl}
                 controls
+                onLoadedMetadata={() => {
+                  if (audioRef.current) {
+                    audioRef.current.playbackRate = audioPlaybackRate
+                  }
+                }}
+                onError={() => {
+                  setErrorMessage('Could not play this audio file in your browser.')
+                }}
                 className="w-full h-8"
               />
 

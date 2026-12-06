@@ -33,8 +33,13 @@ export class BrowserTTSProvider implements TTSProvider {
 
   private activeUtterance: SpeechSynthesisUtterance | null = null
   private previewUtterance: SpeechSynthesisUtterance | null = null
+  private previewResolver: (() => void) | null = null
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null
+  private keepAliveResetTimer: ReturnType<typeof setTimeout> | null = null
+  private chunkDelayTimer: ReturnType<typeof setTimeout> | null = null
+  private keepAliveTicking = false
   private isCancelled = false
+  private runId = 0
   private currentChunks: SpeechChunk[] = []
   private currentChunkIndex = 0
 
@@ -72,18 +77,28 @@ export class BrowserTTSProvider implements TTSProvider {
 
     return new Promise<SpeechSynthesisVoice[]>((resolve) => {
       let resolved = false
-      const finish = (result: SpeechSynthesisVoice[]) => {
-        if (!resolved) {
-          resolved = true
-          resolve(result)
-        }
-      }
-
+      let interval: ReturnType<typeof setInterval> | null = null
       const onVoicesChanged = () => {
         const v = window.speechSynthesis.getVoices()
         if (v && v.length > 0) {
-          window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged)
           finish(v)
+        }
+      }
+      const cleanupListeners = () => {
+        if (interval) {
+          clearInterval(interval)
+          interval = null
+        }
+        window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged)
+        if ('onvoiceschanged' in window.speechSynthesis && window.speechSynthesis.onvoiceschanged === onVoicesChanged) {
+          window.speechSynthesis.onvoiceschanged = null
+        }
+      }
+      const finish = (result: SpeechSynthesisVoice[]) => {
+        if (!resolved) {
+          resolved = true
+          cleanupListeners()
+          resolve(result)
         }
       }
 
@@ -94,15 +109,11 @@ export class BrowserTTSProvider implements TTSProvider {
 
       // Polling fallback every 60ms up to 1.5s
       const startTime = Date.now()
-      const interval = setInterval(() => {
+      interval = setInterval(() => {
         const v = window.speechSynthesis.getVoices()
         if (v && v.length > 0) {
-          clearInterval(interval)
-          window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged)
           finish(v)
         } else if (Date.now() - startTime > 1500) {
-          clearInterval(interval)
-          window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged)
           finish(v || [])
         }
       }, 60)
@@ -166,6 +177,18 @@ export class BrowserTTSProvider implements TTSProvider {
       clearInterval(this.keepAliveTimer)
       this.keepAliveTimer = null
     }
+    if (this.keepAliveResetTimer) {
+      clearTimeout(this.keepAliveResetTimer)
+      this.keepAliveResetTimer = null
+    }
+    this.keepAliveTicking = false
+  }
+
+  private clearChunkDelay(): void {
+    if (this.chunkDelayTimer) {
+      clearTimeout(this.chunkDelayTimer)
+      this.chunkDelayTimer = null
+    }
   }
 
   async speak(
@@ -192,6 +215,7 @@ export class BrowserTTSProvider implements TTSProvider {
     // Stop ongoing speech
     this.stop()
     this.isCancelled = false
+    const activeRunId = this.runId
 
     // Chunk text using multi-script punctuation processor
     const chunks = createIntelligentSpeechChunks(trimmed, 165)
@@ -200,11 +224,12 @@ export class BrowserTTSProvider implements TTSProvider {
     this.currentChunks = chunks
     this.currentChunkIndex = 0
 
-    const rawVoices = window.speechSynthesis.getVoices()
+    const rawVoices = await BrowserTTSProvider.loadSystemVoices()
+    if (this.isCancelled || activeRunId !== this.runId) return
     const targetVoice = rawVoices.find((v) => v.voiceURI === options.voiceId) || null
 
     const speakChunk = (index: number) => {
-      if (this.isCancelled) return
+      if (this.isCancelled || activeRunId !== this.runId) return
       if (index >= chunks.length) {
         this.clearKeepAlive()
         this.activeUtterance = null
@@ -238,15 +263,25 @@ export class BrowserTTSProvider implements TTSProvider {
           this.clearKeepAlive()
           this.keepAliveTimer = setInterval(() => {
             if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+              this.keepAliveTicking = true
               window.speechSynthesis.pause()
               window.speechSynthesis.resume()
+              if (this.keepAliveResetTimer) clearTimeout(this.keepAliveResetTimer)
+              this.keepAliveResetTimer = setTimeout(() => {
+                this.keepAliveResetTimer = null
+                this.keepAliveTicking = false
+              }, 120)
             }
           }, 9000)
         }
       }
 
-      utterance.onpause = () => callbacks.onPause?.()
-      utterance.onresume = () => callbacks.onResume?.()
+      utterance.onpause = () => {
+        if (!this.keepAliveTicking && !this.isCancelled) callbacks.onPause?.()
+      }
+      utterance.onresume = () => {
+        if (!this.keepAliveTicking && !this.isCancelled) callbacks.onResume?.()
+      }
 
       utterance.onend = () => {
         this.clearKeepAlive()
@@ -256,7 +291,9 @@ export class BrowserTTSProvider implements TTSProvider {
         if (this.currentChunkIndex < chunks.length) {
           // Dynamic natural breathing pause between sentences/paragraphs
           const pauseMs = chunk.pauseAfterMs || 120
-          setTimeout(() => {
+          this.clearChunkDelay()
+          this.chunkDelayTimer = setTimeout(() => {
+            this.chunkDelayTimer = null
             speakChunk(this.currentChunkIndex)
           }, pauseMs)
         } else {
@@ -267,8 +304,13 @@ export class BrowserTTSProvider implements TTSProvider {
 
       utterance.onerror = (event) => {
         this.clearKeepAlive()
-        if (event.error === 'canceled' || event.error === 'interrupted') return
         this.activeUtterance = null
+        if (event.error === 'canceled' || event.error === 'interrupted') {
+          if (!this.isCancelled && activeRunId === this.runId) {
+            callbacks.onEnd?.()
+          }
+          return
+        }
         callbacks.onError?.(new Error(`Browser speech error: ${event.error || 'Playback stopped'}`))
       }
 
@@ -293,7 +335,14 @@ export class BrowserTTSProvider implements TTSProvider {
 
   stop(): void {
     this.isCancelled = true
+    this.runId += 1
     this.clearKeepAlive()
+    this.clearChunkDelay()
+    if (this.previewResolver) {
+      const finishPreview = this.previewResolver
+      this.previewResolver = null
+      finishPreview()
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel()
     }
@@ -305,7 +354,10 @@ export class BrowserTTSProvider implements TTSProvider {
     if (!(await this.isAvailable())) return
 
     this.stop()
-    const rawVoices = window.speechSynthesis.getVoices()
+    this.isCancelled = false
+    const activeRunId = this.runId
+    const rawVoices = await BrowserTTSProvider.loadSystemVoices()
+    if (this.isCancelled || activeRunId !== this.runId) return
     const voice = rawVoices.find((v) => v.voiceURI === voiceId)
     if (!voice) return
 
@@ -320,6 +372,23 @@ export class BrowserTTSProvider implements TTSProvider {
     utterance.volume = options?.volume ?? 1.0
 
     this.previewUtterance = utterance
-    window.speechSynthesis.speak(utterance)
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        if (this.previewResolver === finish) {
+          this.previewResolver = null
+        }
+        if (this.previewUtterance === utterance) {
+          this.previewUtterance = null
+        }
+        resolve()
+      }
+      this.previewResolver = finish
+      utterance.onend = finish
+      utterance.onerror = finish
+      window.speechSynthesis.speak(utterance)
+    })
   }
 }

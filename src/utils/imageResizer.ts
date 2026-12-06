@@ -65,9 +65,10 @@ export const RESIZE_PRESETS: ResizePreset[] = [
 
 export const MIN_DIMENSION = 1
 export const MAX_DIMENSION = 8192
+export const MAX_CANVAS_PIXELS = 16_000_000 // ~16 MP cross-browser / iOS canvas safety limit
 export const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024 // 50 MB
 
-export const SUPPORTED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const
+export const SUPPORTED_MIME_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'] as const
 export type SupportedMimeType = typeof SUPPORTED_MIME_TYPES[number]
 
 export interface FileValidationResult {
@@ -76,18 +77,23 @@ export interface FileValidationResult {
 }
 
 /**
- * Validates file MIME type and maximum allowable size.
+ * Validates file MIME type and maximum allowable size (rejects spoofed non-image MIMEs such as SVG/HTML).
  */
 export function validateImageFile(file: File): FileValidationResult {
   if (!file) {
     return { valid: false, error: 'No file provided.' }
   }
 
-  // Check MIME type
-  const isSupportedType = SUPPORTED_MIME_TYPES.includes(file.type as SupportedMimeType)
+  if (file.size === 0) {
+    return { valid: false, error: 'The selected image file is empty (0 bytes).' }
+  }
+
+  const lowerType = (file.type || '').toLowerCase()
+  const isSupportedType = SUPPORTED_MIME_TYPES.includes(lowerType as SupportedMimeType)
   const hasSupportedExt = /\.(jpe?g|png|webp)$/i.test(file.name)
 
-  if (!isSupportedType && !hasSupportedExt) {
+  // If browser reports a non-empty MIME, enforce strict allowlist regardless of filename extension.
+  if (lowerType ? !isSupportedType : !hasSupportedExt) {
     return {
       valid: false,
       error: 'Unsupported image format. Please select a JPG, JPEG, PNG, or WebP image.',
@@ -102,6 +108,28 @@ export function validateImageFile(file: File): FileValidationResult {
   }
 
   return { valid: true, error: null }
+}
+
+/**
+ * Scales dimensions down proportionally when total pixels exceed safe browser canvas budget.
+ */
+export function clampDimensionsToPixelBudget(
+  width: number,
+  height: number,
+  maxPixels = MAX_CANVAS_PIXELS,
+): { width: number; height: number; wasClamped: boolean } {
+  const safeW = clampDimension(width)
+  const safeH = clampDimension(height)
+  const pixels = safeW * safeH
+  if (pixels <= maxPixels) {
+    return { width: safeW, height: safeH, wasClamped: false }
+  }
+  const ratio = Math.sqrt(maxPixels / pixels)
+  return {
+    width: Math.max(MIN_DIMENSION, Math.floor(safeW * ratio)),
+    height: Math.max(MIN_DIMENSION, Math.floor(safeH * ratio)),
+    wasClamped: true,
+  }
 }
 
 /**

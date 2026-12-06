@@ -147,31 +147,54 @@ export const OptimizeExportModal: React.FC<OptimizeExportModalProps> = ({
 
     let tempPdfDoc: pdfjsLib.PDFDocumentProxy | null = null
     try {
-      // Lossless keeps existing flattenForms option and renders optional preview from loadedPdf;
-      // Balanced / Strong bake & flatten unsaved AcroForm values into an isolated temporary PDF stream.
-      const baseBytes = await exportEditedPdf(
-        loadedPdf.arrayBuffer,
-        pages,
-        annotations,
-        loadedPdf.fileName,
-        loadedPdf.sourceDocs,
-        false,
-        null,
-        {
-          formValues,
-          flattenForms: isRasterized ? true : flattenForms,
-          metadata,
-          stripMetadata: stripMetadata || compStripMeta,
-          watermark,
-          pageNumbers,
-          headerFooter,
-          onFormWarnings: isRasterized ? (w) => collectedWarnings.push(...w) : undefined,
-        }
-      )
+      const hasUnrecoverableSource =
+        Boolean(loadedPdf.documentInfo?.hasUnrecoverableEncryption) ||
+        pages.some(
+          (p) => !p.isBlank && p.sourceDocId && loadedPdf.sourceDocs?.[p.sourceDocId]?.hasUnrecoverableEncryption
+        )
 
-      if (isRasterized) {
-        setProgressMsg('Loading temporary flattened document for raster compression...')
-        tempPdfDoc = await loadTempPdfProxy(baseBytes)
+      if (hasUnrecoverableSource && !isRasterized) {
+        throw new Error(
+          'Source PDF encryption prevents lossless vector export. Choose Balanced or Strong compression to rasterize and export a clean decrypted copy.'
+        )
+      }
+
+      // Lossless and unencrypted sources bake vector edits/AcroForms via exportEditedPdf;
+      // unrecoverably encrypted sources skip pdf-lib lossless assembly in Balanced/Strong mode
+      // and rasterize directly from PDF.js pages + annotations via renderCompositePageToDataUrl.
+      let baseBytes: Uint8Array
+      if (hasUnrecoverableSource && isRasterized) {
+        baseBytes = new Uint8Array(loadedPdf.arrayBuffer)
+        if (Object.values(formValues).some((v) => v !== '' && v !== false)) {
+          collectedWarnings.push(
+            'Form field values could not be vector-flattened on this encrypted cipher; visible PDF pages, annotations, and stamps were rasterized cleanly.'
+          )
+        }
+      } else {
+        baseBytes = await exportEditedPdf(
+          loadedPdf.arrayBuffer,
+          pages,
+          annotations,
+          loadedPdf.fileName,
+          loadedPdf.sourceDocs,
+          false,
+          null,
+          {
+            formValues,
+            flattenForms: isRasterized ? true : flattenForms,
+            metadata,
+            stripMetadata: stripMetadata || compStripMeta,
+            watermark,
+            pageNumbers,
+            headerFooter,
+            onFormWarnings: isRasterized ? (w) => collectedWarnings.push(...w) : undefined,
+          }
+        )
+
+        if (isRasterized) {
+          setProgressMsg('Loading temporary flattened document for raster compression...')
+          tempPdfDoc = await loadTempPdfProxy(baseBytes)
+        }
       }
       const activeTempDoc = tempPdfDoc
 

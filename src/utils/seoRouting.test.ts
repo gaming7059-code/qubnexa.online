@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolvePagesRequest } from '../../functions/_middleware.ts'
+import { handleContactPost } from '../../functions/api/contact.ts'
 import { getFullUrl, normalizeCanonicalPath } from './seo.ts'
 
 const __filename = fileURLToPath(import.meta.url)
@@ -211,4 +212,152 @@ test('Cloudflare Pages middleware handles conditional headers cleanly without fa
   )
   assert.ok(imsCanonical.status === 200 || imsCanonical.status === 304)
   assert.notStrictEqual(imsCanonical.status, 404)
+})
+
+test('Cloudflare middleware injects consistent security headers & Report-Only CSP and externalizes theme bootstrap', async () => {
+  const validNonRoot = new Set(['/tools'])
+  const fetchAsset = createMockAssetsFetch(validNonRoot)
+  const next = async () => new Response('from-next', { status: 200 })
+
+  for (const reqUrl of [
+    'https://qubnexa.online/',
+    'https://qubnexa.online/tools/',
+    'https://qubnexa.online/missing-route',
+    'https://qubnexa.online/api/contact',
+  ]) {
+    const res = await resolvePagesRequest(new Request(reqUrl), fetchAsset, next)
+    assert.strictEqual(res.headers.get('x-frame-options'), 'SAMEORIGIN')
+    assert.strictEqual(res.headers.get('x-content-type-options'), 'nosniff')
+    assert.strictEqual(res.headers.get('referrer-policy'), 'strict-origin-when-cross-origin')
+    assert.strictEqual(res.headers.get('permissions-policy'), 'camera=(), microphone=(self), geolocation=()')
+    assert.ok(res.headers.get('strict-transport-security')?.includes('max-age=31536000'))
+    const csp = res.headers.get('content-security-policy-report-only') || ''
+    assert.ok(csp.includes("object-src 'none'"), `Expected object-src none in CSP on ${reqUrl}`)
+    assert.ok(csp.includes("frame-ancestors 'self'"), `Expected frame-ancestors self in CSP on ${reqUrl}`)
+    assert.ok(csp.includes("base-uri 'self'"))
+  }
+
+  const indexHtml = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf8')
+  assert.ok(indexHtml.includes('theme-init.js'))
+  assert.ok(!indexHtml.includes('var saved = localStorage.getItem'))
+})
+
+test('/api/contact enforces same-origin POST, mandatory timestamp, honeypot, Turnstile, and clean Resend delivery', async () => {
+  const baseBody = {
+    name: 'Ananya Sen',
+    email: 'ananya@example.com',
+    subject: 'Bug report test',
+    message: 'Testing secure contact endpoint validation flow cleanly.',
+    timestamp: Date.now() - 5000,
+    turnstileToken: 'valid-turnstile-token',
+  }
+  const fullEnv = {
+    RESEND_API_KEY: 're_test_123',
+    TURNSTILE_SECRET_KEY: 'ts_secret_123',
+  }
+
+  // 1. Reject cross-origin and localhost-origin requests against production URL
+  const crossOriginRes = await handleContactPost(
+    new Request('https://qubnexa.online/api/contact', {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+      body: JSON.stringify(baseBody),
+    }),
+    fullEnv
+  )
+  assert.strictEqual(crossOriginRes.status, 403)
+
+  const localOriginProdRes = await handleContactPost(
+    new Request('https://qubnexa.online/api/contact', {
+      method: 'POST',
+      headers: { Origin: 'http://localhost:5173', 'Content-Type': 'application/json' },
+      body: JSON.stringify(baseBody),
+    }),
+    fullEnv
+  )
+  assert.strictEqual(localOriginProdRes.status, 403)
+
+  // 2. Reject omitted or zero timestamp bypass
+  const zeroTsRes = await handleContactPost(
+    new Request('https://qubnexa.online/api/contact', {
+      method: 'POST',
+      headers: { Origin: 'https://qubnexa.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...baseBody, timestamp: 0 }),
+    }),
+    fullEnv
+  )
+  assert.strictEqual(zeroTsRes.status, 400)
+
+  // 3. Reject fast submit
+  const fastTsRes = await handleContactPost(
+    new Request('https://qubnexa.online/api/contact', {
+      method: 'POST',
+      headers: { Origin: 'https://qubnexa.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...baseBody, timestamp: Date.now() - 200 }),
+    }),
+    fullEnv
+  )
+  assert.strictEqual(fastTsRes.status, 400)
+
+  // 4. Honeypot returns silent 200 without external fetches
+  let externalCalls = 0
+  const honeypotRes = await handleContactPost(
+    new Request('https://qubnexa.online/api/contact', {
+      method: 'POST',
+      headers: { Origin: 'https://qubnexa.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...baseBody, website: 'https://spam.example' }),
+    }),
+    fullEnv,
+    async () => {
+      externalCalls++
+      return new Response('{}', { status: 200 })
+    }
+  )
+  assert.strictEqual(honeypotRes.status, 200)
+  assert.strictEqual(externalCalls, 0)
+
+  // 5. Missing Turnstile token or mismatched hostname/action fails closed (403)
+  const missingTokenRes = await handleContactPost(
+    new Request('https://qubnexa.online/api/contact', {
+      method: 'POST',
+      headers: { Origin: 'https://qubnexa.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...baseBody, turnstileToken: '' }),
+    }),
+    fullEnv
+  )
+  assert.strictEqual(missingTokenRes.status, 403)
+
+  const wrongHostRes = await handleContactPost(
+    new Request('https://qubnexa.online/api/contact', {
+      method: 'POST',
+      headers: { Origin: 'https://qubnexa.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify(baseBody),
+    }),
+    fullEnv,
+    async () =>
+      new Response(JSON.stringify({ success: true, action: 'contact', hostname: 'attacker.example' }), {
+        status: 200,
+      })
+  )
+  assert.strictEqual(wrongHostRes.status, 403)
+
+  // 6. Valid same-origin + verified Turnstile delivers cleanly via Resend
+  const okRes = await handleContactPost(
+    new Request('https://qubnexa.online/api/contact', {
+      method: 'POST',
+      headers: { Origin: 'https://qubnexa.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify(baseBody),
+    }),
+    fullEnv,
+    async (input) => {
+      const target = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (target.includes('challenges.cloudflare.com')) {
+        return new Response(JSON.stringify({ success: true, action: 'contact', hostname: 'qubnexa.online' }), {
+          status: 200,
+        })
+      }
+      return new Response(JSON.stringify({ id: 'email_123' }), { status: 200 })
+    }
+  )
+  assert.strictEqual(okRes.status, 200)
 })

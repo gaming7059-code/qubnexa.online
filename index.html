@@ -35,17 +35,7 @@
     <link rel="manifest" href="%BASE_URL%manifest.webmanifest" />
     <link rel="preload" as="image" href="%BASE_URL%branding/qubnexa-icon.png" type="image/png" fetchpriority="high" />
 
-    <script>
-      (function() {
-        try {
-          var saved = localStorage.getItem('qubnexa_theme') || localStorage.getItem('smarttools_theme');
-          if (saved === 'dark') {
-            document.documentElement.classList.add('dark');
-            document.documentElement.style.colorScheme = 'dark';
-          }
-        } catch (e) {}
-      })();
-    </script>
+    <script src="%BASE_URL%theme-init.js"></script>
   </head>
   <body class="bg-slate-50 text-slate-900 font-sans antialiased min-h-screen">
     <div id="root"></div>

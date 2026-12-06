@@ -62,10 +62,11 @@ export async function extractPdfFormFields(
   const widgetsByName = new Map<string, PdfFormWidget[]>()
   if (pdfDoc) {
     for (let pIdx = 0; pIdx < pdfDoc.numPages; pIdx++) {
+      let page: { getViewport: Function; getAnnotations: Function; cleanup?: () => void } | null = null
       try {
-        const page = await pdfDoc.getPage(pIdx + 1)
-        const viewport = page.getViewport({ scale: 1.0, rotation: 0 })
-        const rawAnns = (await page.getAnnotations({ intent: 'display' })) as PdfJsAnnotation[]
+        page = await pdfDoc.getPage(pIdx + 1)
+        const viewport = page!.getViewport({ scale: 1.0, rotation: 0 })
+        const rawAnns = (await page!.getAnnotations({ intent: 'display' })) as PdfJsAnnotation[]
         for (const ann of rawAnns) {
           if (ann.subtype !== 'Widget' || !ann.fieldName || !ann.rect || ann.rect.length !== 4) {
             continue
@@ -93,6 +94,8 @@ export async function extractPdfFormFields(
         }
       } catch {
         // Skip annotation scan failures on individual pages
+      } finally {
+        page?.cleanup?.()
       }
     }
   }

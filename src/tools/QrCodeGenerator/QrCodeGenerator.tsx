@@ -21,11 +21,13 @@ import {
   type WifiConfig,
   type EmailConfig,
   type VCardConfig,
-  formatUrlPayload,
+  MAX_QR_PAYLOAD_CHARS,
+  isValidHexColor,
+  validateUrlPayload,
   formatWifiPayload,
-  formatEmailPayload,
+  validateEmailPayload,
   formatPhonePayload,
-  formatVCardPayload,
+  validateVCardPayload,
   renderQrToCanvas,
   generateQrSvgString,
   copyCanvasImageToClipboard,
@@ -83,33 +85,67 @@ export const QrCodeGenerator: React.FC = () => {
   // UI feedback states
   const [copiedStatus, setCopiedStatus] = useState<'idle' | 'copied' | 'error'>('idle')
   const [isGenerating, setIsGenerating] = useState(false)
+  const [renderError, setRenderError] = useState<string | null>(null)
   const [showWifiPassword, setShowWifiPassword] = useState(false)
 
-  // Compute Active Payload
-  const currentPayload = useMemo(() => {
-    switch (activeType) {
-      case 'url':
-        return formatUrlPayload(urlInput)
-      case 'text':
-        return textInput.trim()
-      case 'wifi':
-        return formatWifiPayload(wifiConfig)
-      case 'email':
-        return formatEmailPayload(emailConfig)
-      case 'phone':
-        return formatPhonePayload(phoneInput)
-      case 'vcard':
-        return formatVCardPayload(vCardConfig)
-      default:
-        return ''
+  // Compute Active Payload + field/hex validation
+  const { currentPayload, validationError } = useMemo(() => {
+    if (!isValidHexColor(darkColor) || !isValidHexColor(lightColor)) {
+      return {
+        currentPayload: '',
+        validationError: 'Foreground and background colors must be valid hex codes (e.g., #000000 and #FFFFFF).',
+      }
     }
-  }, [activeType, urlInput, textInput, wifiConfig, emailConfig, phoneInput, vCardConfig])
+
+    let payload = ''
+    let error: string | null = null
+
+    switch (activeType) {
+      case 'url': {
+        const res = validateUrlPayload(urlInput)
+        payload = res.value
+        error = res.error ?? null
+        break
+      }
+      case 'text':
+        payload = textInput.trim()
+        break
+      case 'wifi':
+        payload = formatWifiPayload(wifiConfig)
+        break
+      case 'email': {
+        const res = validateEmailPayload(emailConfig)
+        payload = res.value
+        error = res.error ?? null
+        break
+      }
+      case 'phone':
+        payload = formatPhonePayload(phoneInput)
+        break
+      case 'vcard': {
+        const res = validateVCardPayload(vCardConfig)
+        payload = res.value
+        error = res.error ?? null
+        break
+      }
+    }
+
+    if (!error && payload.length > MAX_QR_PAYLOAD_CHARS) {
+      return {
+        currentPayload: '',
+        validationError: `Input exceeds maximum QR capacity (${payload.length} / ${MAX_QR_PAYLOAD_CHARS} characters). Shorten the text or lower error correction.`,
+      }
+    }
+
+    return { currentPayload: payload, validationError: error }
+  }, [activeType, urlInput, textInput, wifiConfig, emailConfig, phoneInput, vCardConfig, darkColor, lightColor])
 
   // Live Render QR Code to Canvas
   useEffect(() => {
     let isCancelled = false
     const render = async () => {
       if (!canvasRef.current) return
+      setRenderError(null)
       setIsGenerating(true)
       try {
         await renderQrToCanvas(canvasRef.current, currentPayload, {
@@ -119,7 +155,14 @@ export const QrCodeGenerator: React.FC = () => {
           errorCorrectionLevel: errorCorrection,
         })
       } catch (err) {
-        console.error('QR rendering error:', err)
+        if (!isCancelled) {
+          const msg = err instanceof Error ? err.message : 'Unable to encode this input as a QR code.'
+          setRenderError(
+            msg.toLowerCase().includes('too big') || msg.toLowerCase().includes('amount of data')
+              ? 'Input is too long for the selected Error Correction level. Shorten the content or choose Low (L).'
+              : msg
+          )
+        }
       } finally {
         if (!isCancelled) setIsGenerating(false)
       }
@@ -131,17 +174,22 @@ export const QrCodeGenerator: React.FC = () => {
     }
   }, [currentPayload, qrSize, margin, darkColor, lightColor, errorCorrection])
 
+  const activeError = validationError || renderError
+  const canExport = Boolean(currentPayload) && !activeError && !isGenerating
+
   // Download Handlers
   const handleDownloadPng = () => {
-    if (!canvasRef.current || !currentPayload) return
+    if (!canvasRef.current || !canExport) return
     const link = document.createElement('a')
     link.download = `qubnexa-qr-${activeType}.png`
     link.href = canvasRef.current.toDataURL('image/png')
+    document.body.appendChild(link)
     link.click()
+    document.body.removeChild(link)
   }
 
   const handleDownloadSvg = async () => {
-    if (!currentPayload) return
+    if (!canExport) return
     try {
       const svgString = await generateQrSvgString(currentPayload, {
         width: qrSize,
@@ -154,15 +202,17 @@ export const QrCodeGenerator: React.FC = () => {
       const link = document.createElement('a')
       link.download = `qubnexa-qr-${activeType}.svg`
       link.href = url
+      document.body.appendChild(link)
       link.click()
-      URL.revokeObjectURL(url)
+      document.body.removeChild(link)
+      setTimeout(() => URL.revokeObjectURL(url), 1500)
     } catch (err) {
-      console.error('Failed to export SVG:', err)
+      setRenderError(err instanceof Error ? err.message : 'Failed to export SVG.')
     }
   }
 
   const handleCopyImage = async () => {
-    if (!canvasRef.current || !currentPayload) return
+    if (!canvasRef.current || !canExport) return
     const success = await copyCanvasImageToClipboard(canvasRef.current)
     if (success) {
       setCopiedStatus('copied')
@@ -648,20 +698,29 @@ export const QrCodeGenerator: React.FC = () => {
 
             {/* QR Canvas Display */}
             <div className="flex items-center justify-center p-4 rounded-2xl bg-slate-50 dark:bg-[#050814] border border-slate-100 dark:border-slate-800 min-h-[300px]">
-              {currentPayload ? (
-                <div className="relative group">
-                  <canvas
-                    ref={canvasRef}
-                    className="max-w-full h-auto rounded-xl shadow-md border border-slate-200/60 dark:border-slate-700/60 transition-transform duration-200 group-hover:scale-[1.01]"
-                    style={{ width: '260px', height: '260px' }}
-                  />
-                  {isGenerating && (
-                    <div className="absolute inset-0 bg-white/70 dark:bg-[#0B1020]/70 backdrop-blur-2xs flex items-center justify-center rounded-xl">
-                      <span className="text-xs font-semibold text-blue-600 animate-pulse">Rendering...</span>
-                    </div>
-                  )}
+              <div className={currentPayload && !activeError ? 'relative group' : 'hidden'}>
+                <canvas
+                  ref={canvasRef}
+                  className="max-w-full h-auto rounded-xl shadow-md border border-slate-200/60 dark:border-slate-700/60 transition-transform duration-200 group-hover:scale-[1.01]"
+                  style={{ width: '260px', height: '260px' }}
+                />
+                {isGenerating && (
+                  <div className="absolute inset-0 bg-white/70 dark:bg-[#0B1020]/70 backdrop-blur-2xs flex items-center justify-center rounded-xl">
+                    <span className="text-xs font-semibold text-blue-600 animate-pulse">Rendering...</span>
+                  </div>
+                )}
+              </div>
+              {activeError ? (
+                <div role="alert" className="text-center py-10 px-4 space-y-2">
+                  <AlertCircle className="h-8 w-8 text-rose-500 mx-auto" />
+                  <p className="text-sm font-semibold text-rose-700 dark:text-rose-300">
+                    Unable to Generate QR Code
+                  </p>
+                  <p className="text-xs text-rose-600 dark:text-rose-400 max-w-xs mx-auto">
+                    {activeError}
+                  </p>
                 </div>
-              ) : (
+              ) : !currentPayload ? (
                 <div className="text-center py-12 px-4 space-y-2">
                   <AlertCircle className="h-8 w-8 text-amber-500 mx-auto" />
                   <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">
@@ -671,7 +730,7 @@ export const QrCodeGenerator: React.FC = () => {
                     Please provide a URL, text, or Wi-Fi credentials to generate your live QR code.
                   </p>
                 </div>
-              )}
+              ) : null}
             </div>
 
             {/* Action Buttons */}
@@ -680,8 +739,8 @@ export const QrCodeGenerator: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleDownloadPng}
-                  disabled={!currentPayload}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-4 py-3 text-xs sm:text-sm font-bold shadow-md shadow-blue-500/20 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
+                  disabled={!canExport}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-4 py-3 text-xs sm:text-sm font-bold shadow-md shadow-blue-500/20 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer disabled:cursor-not-allowed"
                 >
                   <Download className="h-4 w-4" />
                   <span>Download PNG</span>
@@ -690,8 +749,8 @@ export const QrCodeGenerator: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleDownloadSvg}
-                  disabled={!currentPayload}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-blue-400 bg-white dark:bg-[#11182D] disabled:opacity-50 text-slate-800 dark:text-slate-200 px-4 py-3 text-xs sm:text-sm font-bold shadow-2xs transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
+                  disabled={!canExport}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-blue-400 bg-white dark:bg-[#11182D] disabled:opacity-50 text-slate-800 dark:text-slate-200 px-4 py-3 text-xs sm:text-sm font-bold shadow-2xs transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer disabled:cursor-not-allowed"
                 >
                   <Download className="h-4 w-4 text-purple-500" />
                   <span>Download SVG</span>
@@ -701,8 +760,8 @@ export const QrCodeGenerator: React.FC = () => {
               <button
                 type="button"
                 onClick={handleCopyImage}
-                disabled={!currentPayload}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-[#16203B] disabled:opacity-50 text-slate-700 dark:text-slate-300 px-4 py-2.5 text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
+                disabled={!canExport}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-[#16203B] disabled:opacity-50 text-slate-700 dark:text-slate-300 px-4 py-2.5 text-xs font-semibold shadow-2xs transition-colors cursor-pointer disabled:cursor-not-allowed"
               >
                 {copiedStatus === 'copied' ? (
                   <>

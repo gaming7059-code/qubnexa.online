@@ -17,6 +17,7 @@ import {
   Palette,
   Crosshair
 } from 'lucide-react'
+import { clampDimensionsToPixelBudget, validateImageFile } from '../../utils/imageResizer'
 
 export type ScaleFactor = 1 | 2 | 4
 export type OutputFormat = 'image/jpeg' | 'image/png'
@@ -60,16 +61,22 @@ export const ImageQualityIncreaser: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const imgElementRef = useRef<HTMLImageElement | null>(null)
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
+  const originalUrlRef = useRef<string | null>(null)
   const processedUrlRef = useRef<string | null>(null)
   const isDraggingSplit = useRef<boolean>(false)
 
-  // Clean up Object URLs on change/unmount
+  // Clean up Object URLs strictly on unmount
   useEffect(() => {
+    const handleWindowMouseUp = () => {
+      isDraggingSplit.current = false
+    }
+    window.addEventListener('mouseup', handleWindowMouseUp)
     return () => {
-      if (originalUrl) URL.revokeObjectURL(originalUrl)
+      window.removeEventListener('mouseup', handleWindowMouseUp)
+      if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current)
       if (processedUrlRef.current) URL.revokeObjectURL(processedUrlRef.current)
     }
-  }, [originalUrl])
+  }, [])
 
   const formatBytes = (bytes: number): string => {
     if (bytes <= 0) return '0 B'
@@ -81,21 +88,26 @@ export const ImageQualityIncreaser: React.FC = () => {
   // Handle uploaded image
   const handleImageUpload = (file: File) => {
     setErrorMessage(null)
-    const validTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp']
-    if (!validTypes.includes(file.type.toLowerCase()) && !/\.(jpe?g|png|webp)$/i.test(file.name)) {
-      setErrorMessage('Please upload a valid image file (JPG, PNG, or WebP).')
+    const validation = validateImageFile(file)
+    if (!validation.valid) {
+      setErrorMessage(validation.error || 'Please upload a valid image file (JPG, PNG, or WebP).')
       return
     }
 
-    if (originalUrl) URL.revokeObjectURL(originalUrl)
-    if (processedUrl) {
-      URL.revokeObjectURL(processedUrl)
+    if (originalUrlRef.current) {
+      URL.revokeObjectURL(originalUrlRef.current)
+      originalUrlRef.current = null
+    }
+    if (processedUrlRef.current) {
+      URL.revokeObjectURL(processedUrlRef.current)
+      processedUrlRef.current = null
       setProcessedUrl(null)
     }
 
     const url = URL.createObjectURL(file)
     const img = new Image()
     img.onload = () => {
+      originalUrlRef.current = url
       setImageFile(file)
       setOriginalUrl(url)
       setOriginalWidth(img.naturalWidth)
@@ -104,144 +116,132 @@ export const ImageQualityIncreaser: React.FC = () => {
       imgElementRef.current = img
     }
     img.onerror = () => {
+      URL.revokeObjectURL(url)
       setErrorMessage('Failed to decode the selected image. Please try another file.')
     }
     img.src = url
   }
 
-  // Real Convolution & Pixel Processing Engine
+  // Real Convolution & Pixel Processing Engine (clamped to 16 MP safe canvas limit)
   const processImageCanvas = useCallback(
-    async (targetScale: ScaleFactor, currentAdj: Adjustments, format: OutputFormat): Promise<{ url: string; size: number }> => {
+    async (targetScale: ScaleFactor, currentAdj: Adjustments, format: OutputFormat): Promise<{ url: string; size: number; wasClamped: boolean; width: number; height: number }> => {
       if (!imgElementRef.current || originalWidth === 0 || originalHeight === 0) {
         throw new Error('No source image available')
       }
 
       const source = imgElementRef.current
-      const targetW = originalWidth * targetScale
-      const targetH = originalHeight * targetScale
+      const rawW = originalWidth * targetScale
+      const rawH = originalHeight * targetScale
+      const { width: targetW, height: targetH, wasClamped } = clampDimensionsToPixelBudget(rawW, rawH)
 
-      // Create main canvas
       const canvas = document.createElement('canvas')
-      canvas.width = targetW
-      canvas.height = targetH
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })
-      if (!ctx) throw new Error('Could not initialize Canvas 2D context')
+      const stepCanvas = document.createElement('canvas')
+      try {
+        canvas.width = targetW
+        canvas.height = targetH
+        const ctx = canvas.getContext('2d', { willReadFrequently: true })
+        if (!ctx) throw new Error('Could not initialize Canvas 2D context')
 
-      ctx.imageSmoothingEnabled = true
-      ctx.imageSmoothingQuality = 'high'
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
 
-      // Multi-pass stepped super-sampling if 4x upscale
-      if (targetScale === 4) {
-        // Step 1: 1x -> 2x
-        const stepCanvas = document.createElement('canvas')
-        stepCanvas.width = originalWidth * 2
-        stepCanvas.height = originalHeight * 2
-        const stepCtx = stepCanvas.getContext('2d')
-        if (stepCtx) {
-          stepCtx.imageSmoothingEnabled = true
-          stepCtx.imageSmoothingQuality = 'high'
-          stepCtx.drawImage(source, 0, 0, stepCanvas.width, stepCanvas.height)
-          // Step 2: 2x -> 4x
-          ctx.drawImage(stepCanvas, 0, 0, targetW, targetH)
+        // Multi-pass stepped super-sampling if 4x upscale
+        if (targetScale === 4 && targetW > originalWidth * 2) {
+          stepCanvas.width = originalWidth * 2
+          stepCanvas.height = originalHeight * 2
+          const stepCtx = stepCanvas.getContext('2d')
+          if (stepCtx) {
+            stepCtx.imageSmoothingEnabled = true
+            stepCtx.imageSmoothingQuality = 'high'
+            stepCtx.drawImage(source, 0, 0, stepCanvas.width, stepCanvas.height)
+            ctx.drawImage(stepCanvas, 0, 0, targetW, targetH)
+          } else {
+            ctx.drawImage(source, 0, 0, targetW, targetH)
+          }
         } else {
           ctx.drawImage(source, 0, 0, targetW, targetH)
         }
-      } else {
-        ctx.drawImage(source, 0, 0, targetW, targetH)
-      }
 
-      // Pixel-level enhancement: Unsharp Masking + Contrast + Brightness + Saturation
-      const imgData = ctx.getImageData(0, 0, targetW, targetH)
-      const data = imgData.data
-      const width = targetW
-      const height = targetH
+        const imgData = ctx.getImageData(0, 0, targetW, targetH)
+        const data = imgData.data
+        const width = targetW
+        const height = targetH
+        const originalBuffer = new Uint8ClampedArray(data)
 
-      // Clone original data for unsharp mask 3x3 convolution
-      const originalBuffer = new Uint8ClampedArray(data)
+        const c = currentAdj.contrast
+        const contrastFactor = (259 * (c + 255)) / (255 * (259 - c))
+        const brightnessAdd = (currentAdj.brightness / 100) * 128
+        const satMultiplier = 1 + currentAdj.saturation / 100
+        const sharpAmount = (currentAdj.sharpness / 100) * 0.75
 
-      // Contrast factor calculation
-      const c = currentAdj.contrast
-      const contrastFactor = (259 * (c + 255)) / (255 * (259 - c))
+        for (let y = 0; y < height; y++) {
+          const yOffset = y * width
+          const yTop = (y > 0 ? y - 1 : y) * width
+          const yBottom = (y < height - 1 ? y + 1 : y) * width
 
-      // Brightness addition
-      const brightnessAdd = (currentAdj.brightness / 100) * 128
+          for (let x = 0; x < width; x++) {
+            const idx = (yOffset + x) * 4
+            const xLeft = x > 0 ? x - 1 : x
+            const xRight = x < width - 1 ? x + 1 : x
 
-      // Saturation multiplier
-      const satMultiplier = 1 + currentAdj.saturation / 100
+            for (let ch = 0; ch < 3; ch++) {
+              const currentVal = originalBuffer[idx + ch]
+              let val = currentVal
 
-      // Sharpening weight
-      const sharpAmount = (currentAdj.sharpness / 100) * 0.75
+              if (sharpAmount > 0) {
+                const top = originalBuffer[(yTop + x) * 4 + ch]
+                const bottom = originalBuffer[(yBottom + x) * 4 + ch]
+                const left = originalBuffer[(yOffset + xLeft) * 4 + ch]
+                const right = originalBuffer[(yOffset + xRight) * 4 + ch]
 
-      // Single-pass convolution & color adjustment
-      for (let y = 0; y < height; y++) {
-        const yOffset = y * width
-        const yTop = (y > 0 ? y - 1 : y) * width
-        const yBottom = (y < height - 1 ? y + 1 : y) * width
+                const laplacian = 4 * currentVal - (top + bottom + left + right)
+                val = currentVal + sharpAmount * laplacian
+              }
 
-        for (let x = 0; x < width; x++) {
-          const idx = (yOffset + x) * 4
-          const xLeft = x > 0 ? x - 1 : x
-          const xRight = x < width - 1 ? x + 1 : x
-
-          // 3x3 Unsharp Mask kernel on RGB channels
-          for (let ch = 0; ch < 3; ch++) {
-            const currentVal = originalBuffer[idx + ch]
-            let val = currentVal
-
-            if (sharpAmount > 0) {
-              const top = originalBuffer[(yTop + x) * 4 + ch]
-              const bottom = originalBuffer[(yBottom + x) * 4 + ch]
-              const left = originalBuffer[(yOffset + xLeft) * 4 + ch]
-              const right = originalBuffer[(yOffset + xRight) * 4 + ch]
-
-              // Laplacian high-pass delta = 4 * center - (top + bottom + left + right)
-              const laplacian = 4 * currentVal - (top + bottom + left + right)
-              val = currentVal + sharpAmount * laplacian
+              val = val + brightnessAdd
+              val = contrastFactor * (val - 128) + 128
+              data[idx + ch] = val < 0 ? 0 : val > 255 ? 255 : val
             }
 
-            // Brightness
-            val = val + brightnessAdd
+            if (satMultiplier !== 1) {
+              const r = data[idx]
+              const g = data[idx + 1]
+              const b = data[idx + 2]
+              const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
 
-            // Contrast
-            val = contrastFactor * (val - 128) + 128
+              const newR = luminance + satMultiplier * (r - luminance)
+              const newG = luminance + satMultiplier * (g - luminance)
+              const newB = luminance + satMultiplier * (b - luminance)
 
-            data[idx + ch] = val < 0 ? 0 : val > 255 ? 255 : val
-          }
-
-          // Saturation Adjustment via Rec.709 Luminance
-          if (satMultiplier !== 1) {
-            const r = data[idx]
-            const g = data[idx + 1]
-            const b = data[idx + 2]
-            const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-
-            let newR = luminance + satMultiplier * (r - luminance)
-            let newG = luminance + satMultiplier * (g - luminance)
-            let newB = luminance + satMultiplier * (b - luminance)
-
-            data[idx] = newR < 0 ? 0 : newR > 255 ? 255 : newR
-            data[idx + 1] = newG < 0 ? 0 : newG > 255 ? 255 : newG
-            data[idx + 2] = newB < 0 ? 0 : newB > 255 ? 255 : newB
+              data[idx] = newR < 0 ? 0 : newR > 255 ? 255 : newR
+              data[idx + 1] = newG < 0 ? 0 : newG > 255 ? 255 : newG
+              data[idx + 2] = newB < 0 ? 0 : newB > 255 ? 255 : newB
+            }
           }
         }
+
+        ctx.putImageData(imgData, 0, 0)
+
+        return await new Promise((resolve, reject) => {
+          canvas.toBlob(
+            (blob) => {
+              if (!blob) {
+                reject(new Error('Failed to generate output image'))
+                return
+              }
+              const url = URL.createObjectURL(blob)
+              resolve({ url, size: blob.size, wasClamped, width: targetW, height: targetH })
+            },
+            format,
+            format === 'image/jpeg' ? 0.92 : undefined
+          )
+        })
+      } finally {
+        stepCanvas.width = 0
+        stepCanvas.height = 0
+        canvas.width = 0
+        canvas.height = 0
       }
-
-      ctx.putImageData(imgData, 0, 0)
-
-      return new Promise((resolve, reject) => {
-        canvas.toBlob(
-          (blob) => {
-            if (!blob) {
-              reject(new Error('Failed to generate output image'))
-              return
-            }
-            const url = URL.createObjectURL(blob)
-            resolve({ url, size: blob.size })
-          },
-          format,
-          format === 'image/jpeg' ? 0.92 : undefined
-        )
-      })
     },
     [originalWidth, originalHeight]
   )
@@ -261,7 +261,16 @@ export const ImageQualityIncreaser: React.FC = () => {
           processedUrlRef.current = result.url
           setProcessedUrl(result.url)
           setEstimatedSize(result.size)
+          if (result.wasClamped) {
+            setErrorMessage(
+              `Output scaled to ${result.width}×${result.height} px to stay within the 16 MP safe browser canvas budget.`
+            )
+          } else {
+            setErrorMessage(null)
+          }
           setIsProcessing(false)
+        } else {
+          URL.revokeObjectURL(result.url)
         }
       } catch (err: unknown) {
         if (isMounted) {
@@ -466,6 +475,7 @@ export const ImageQualityIncreaser: React.FC = () => {
                 type="button"
                 onMouseDown={() => setShowOriginalOnly(true)}
                 onMouseUp={() => setShowOriginalOnly(false)}
+                onMouseLeave={() => setShowOriginalOnly(false)}
                 onTouchStart={() => setShowOriginalOnly(true)}
                 onTouchEnd={() => setShowOriginalOnly(false)}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
@@ -494,6 +504,7 @@ export const ImageQualityIncreaser: React.FC = () => {
                   ref={splitContainerRef}
                   onMouseMove={handleSplitMouseMove}
                   onMouseUp={handleSplitMouseUp}
+                  onMouseLeave={handleSplitMouseUp}
                   onTouchMove={handleSplitTouchMove}
                   className="relative w-full h-full flex items-center justify-center cursor-ew-resize select-none overflow-hidden"
                   style={{ maxHeight: '560px' }}
@@ -789,14 +800,25 @@ export const ImageQualityIncreaser: React.FC = () => {
 
               {/* Download Action Button */}
               <div className="pt-2">
-                <a
-                  href={processedUrl || '#'}
-                  download={`${imageFile.name.replace(/\.[^/.]+$/, '')}-enhanced-${scaleFactor}x.${outputFormat === 'image/jpeg' ? 'jpg' : 'png'}`}
-                  className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white px-6 py-3.5 text-sm font-bold shadow-lg shadow-indigo-500/25 transition-all duration-200 hover:scale-[1.02] active:scale-[0.98]"
-                >
-                  <Download className="h-4 w-4" />
-                  <span>Download Enhanced Image</span>
-                </a>
+                {processedUrl && !isProcessing ? (
+                  <a
+                    href={processedUrl}
+                    download={`${imageFile.name.replace(/\.[^/.]+$/, '')}-enhanced-${scaleFactor}x.${outputFormat === 'image/jpeg' ? 'jpg' : 'png'}`}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white px-6 py-3.5 text-sm font-bold shadow-lg shadow-indigo-500/25 transition-all duration-200 hover:scale-[1.02] active:scale-[0.98]"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>Download Enhanced Image</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-slate-300 dark:bg-slate-800 text-slate-500 px-6 py-3.5 text-sm font-bold cursor-not-allowed"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>{isProcessing ? 'Enhancing Image...' : 'Download Unavailable'}</span>
+                  </button>
+                )}
                 <p className="text-[11px] text-center text-slate-400 mt-2">
                   Multi-pass canvas pipeline • 100% private in browser
                 </p>

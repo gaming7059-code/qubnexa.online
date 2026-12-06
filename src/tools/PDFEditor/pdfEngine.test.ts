@@ -338,3 +338,15 @@ test('applyFormValuesToPdfLibDoc warns on unsupported field subclasses without f
   await applyFormValuesToPdfLibDoc(doc, {}, true, warnings)
   assert.ok(warnings.some((w) => w.includes('SubmitFormBtn')))
 })
+
+test('inspectPdfEncryption fails closed when encryption headers are malformed or unparseable', async () => {
+  const garbageRes = await inspectPdfEncryption(new Uint8Array([0x00, 0xff, 0x13, 0x37]))
+  assert.strictEqual(garbageRes.encrypted, true)
+  assert.strictEqual(garbageRes.indeterminate, true)
+
+  const malformedEncryptBytes = new TextEncoder().encode(
+    '%PDF-1.7\n1 0 obj\n<< /Encrypt 999 0 R >>\nendobj\ntrailer\n<< /Encrypt 999 0 R >>\n%%EOF'
+  )
+  const malformedRes = await inspectPdfEncryption(malformedEncryptBytes)
+  assert.strictEqual(malformedRes.encrypted, true)
+})

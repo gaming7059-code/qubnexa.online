@@ -13,35 +13,13 @@ import {
   AlertCircle,
 } from 'lucide-react'
 
-interface PassField {
-  key: string
-  label: string
-  value: string
-}
-
-interface PassData {
-  description: string
-  formatVersion: number
-  organizationName: string
-  passTypeIdentifier: string
-  serialNumber: string
-  backgroundColor: string
-  foregroundColor: string
-  labelColor: string
-  logoText: string
-  barcode?: {
-    format: string
-    message: string
-    messageEncoding: string
-    altText?: string
-  }
-  type: 'boardingPass' | 'eventTicket' | 'coupon' | 'storeCard' | 'generic'
-  headerFields?: PassField[]
-  primaryFields?: PassField[]
-  secondaryFields?: PassField[]
-  auxiliaryFields?: PassField[]
-  backFields?: PassField[]
-}
+import {
+  type PassData,
+  MAX_PKPASS_ARCHIVE_BYTES,
+  extractPassJsonFromBuffer,
+  formatPassFieldLabel,
+  toWinAnsiSafeText,
+} from './pkpassParser'
 
 const PRESET_PASSES: Record<string, PassData> = {
   boardingPass: {
@@ -135,116 +113,44 @@ const PRESET_PASSES: Record<string, PassData> = {
   },
 }
 
-// Lightweight browser ZIP extractor for pass.json
-async function extractPassJsonFromZip(file: File): Promise<PassData | null> {
-  const buffer = await file.arrayBuffer()
-  const bytes = new Uint8Array(buffer)
-
-  // Search for "pass.json" filename in zip directory
-  const passJsonBytes = new TextEncoder().encode('pass.json')
-  let foundOffset = -1
-
-  for (let i = 0; i < bytes.length - passJsonBytes.length; i++) {
-    let match = true
-    for (let j = 0; j < passJsonBytes.length; j++) {
-      if (bytes[i + j] !== passJsonBytes[j]) {
-        match = false
-        break
-      }
-    }
-    if (match) {
-      foundOffset = i
-      break
-    }
-  }
-
-  if (foundOffset === -1) {
-    throw new Error('Could not find pass.json inside the .pkpass archive.')
-  }
-
-  // Look backwards for local file header (0x50, 0x4B, 0x03, 0x04)
-  let headerOffset = -1
-  for (let i = Math.max(0, foundOffset - 40); i <= foundOffset; i++) {
-    if (bytes[i] === 0x50 && bytes[i + 1] === 0x4b && bytes[i + 2] === 0x03 && bytes[i + 3] === 0x04) {
-      headerOffset = i
-      break
-    }
-  }
-
-  if (headerOffset !== -1) {
-    const view = new DataView(buffer, headerOffset)
-    const compression = view.getUint16(8, true)
-    const compressedSize = view.getUint32(18, true)
-    const fileNameLen = view.getUint16(26, true)
-    const extraFieldLen = view.getUint16(28, true)
-    const dataStart = headerOffset + 30 + fileNameLen + extraFieldLen
-    const compressedData = bytes.slice(dataStart, dataStart + compressedSize)
-
-    if (compression === 0) {
-      // Stored (no compression)
-      const text = new TextDecoder('utf-8').decode(compressedData)
-      return JSON.parse(text)
-    } else if (compression === 8 && typeof DecompressionStream !== 'undefined') {
-      // Deflated
-      const ds = new DecompressionStream('deflate-raw')
-      const writer = ds.writable.getWriter()
-      writer.write(compressedData)
-      writer.close()
-      const resp = new Response(ds.readable)
-      const text = await resp.text()
-      return JSON.parse(text)
-    }
-  }
-
-  // Fallback: search for opening { and closing } in proximity
-  const decoder = new TextDecoder('utf-8', { fatal: false })
-  const textDump = decoder.decode(bytes)
-  const jsonStart = textDump.indexOf('{"description"') > -1 ? textDump.indexOf('{"description"') : textDump.indexOf('{"formatVersion"')
-  if (jsonStart !== -1) {
-    let braceCount = 0
-    let jsonEnd = -1
-    for (let i = jsonStart; i < textDump.length; i++) {
-      if (textDump[i] === '{') braceCount++
-      else if (textDump[i] === '}') {
-        braceCount--
-        if (braceCount === 0) {
-          jsonEnd = i + 1
-          break
-        }
-      }
-    }
-    if (jsonEnd !== -1) {
-      return JSON.parse(textDump.slice(jsonStart, jsonEnd))
-    }
-  }
-
-  throw new Error('Compressed pass format requires standard browser decompression.')
-}
-
 export const PkpassToPdf: React.FC = () => {
   const [passData, setPassData] = useState<PassData>(PRESET_PASSES.boardingPass)
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('')
   const [isLoading, setIsLoading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
 
-  // Generate QR code whenever barcode message changes
+  // Generate QR code whenever barcode message changes; clear stale QR on failure
   useEffect(() => {
+    let cancelled = false
     const msg = passData.barcode?.message || passData.serialNumber || 'PASS-12345'
     QRCode.toDataURL(msg, {
       width: 200,
       margin: 1,
       color: { dark: '#000000', light: '#ffffff' },
     })
-      .then((url) => setQrCodeUrl(url))
-      .catch((err) => console.error(err))
+      .then((url) => {
+        if (!cancelled) setQrCodeUrl(url)
+      })
+      .catch((err) => {
+        console.error(err)
+        if (!cancelled) setQrCodeUrl('')
+      })
+    return () => {
+      cancelled = true
+    }
   }, [passData])
 
   // Handle .pkpass upload
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
 
-    if (file.size > 25 * 1024 * 1024) {
+    if (file.size <= 0) {
+      setUploadError('Uploaded .pkpass file is empty.')
+      return
+    }
+    if (file.size > MAX_PKPASS_ARCHIVE_BYTES) {
       setUploadError('File exceeds 25MB maximum limit. Please upload an authentic Apple Wallet .pkpass file.')
       return
     }
@@ -253,44 +159,9 @@ export const PkpassToPdf: React.FC = () => {
     setUploadError(null)
 
     try {
-      const parsed = await extractPassJsonFromZip(file)
-      if (parsed) {
-        // Normalize pass type fields
-        let detectedType: PassData['type'] = 'generic'
-        let primary = parsed.primaryFields
-        let secondary = parsed.secondaryFields
-        let auxiliary = parsed.auxiliaryFields
-        let header = parsed.headerFields
-
-        // Check dictionary inside pass.json (e.g. parsed.boardingPass or parsed.eventTicket)
-        const typedObj = (parsed as any).boardingPass ||
-          (parsed as any).eventTicket ||
-          (parsed as any).coupon ||
-          (parsed as any).storeCard ||
-          (parsed as any).generic
-
-        if (typedObj) {
-          primary = primary || typedObj.primaryFields
-          secondary = secondary || typedObj.secondaryFields
-          auxiliary = auxiliary || typedObj.auxiliaryFields
-          header = header || typedObj.headerFields
-          if ((parsed as any).boardingPass) detectedType = 'boardingPass'
-          else if ((parsed as any).eventTicket) detectedType = 'eventTicket'
-          else if ((parsed as any).coupon) detectedType = 'coupon'
-        }
-
-        setPassData({
-          ...parsed,
-          type: detectedType,
-          backgroundColor: parsed.backgroundColor || '#1e293b',
-          foregroundColor: parsed.foregroundColor || '#ffffff',
-          labelColor: parsed.labelColor || '#94a3b8',
-          headerFields: header || [],
-          primaryFields: primary || [],
-          secondaryFields: secondary || [],
-          auxiliaryFields: auxiliary || [],
-        })
-      }
+      const buffer = await file.arrayBuffer()
+      const parsed = await extractPassJsonFromBuffer(buffer)
+      setPassData(parsed)
     } catch (err: unknown) {
       setUploadError((err as Error).message || 'Failed to parse .pkpass archive.')
     } finally {
@@ -305,143 +176,151 @@ export const PkpassToPdf: React.FC = () => {
 
   // Generate crisp standalone PDF using pdf-lib
   const handleDownloadPdf = async () => {
-    const pdfDoc = await PDFDocument.create()
-    const page = pdfDoc.addPage([595.28, 841.89]) // Standard A4 (pts)
-    const font = await pdfDoc.embedFont(StandardFonts.Helvetica)
-    const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
+    try {
+      const pdfDoc = await PDFDocument.create()
+      const page = pdfDoc.addPage([595.28, 841.89]) // Standard A4 (pts)
+      const font = await pdfDoc.embedFont(StandardFonts.Helvetica)
+      const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
 
-    // Background Container
-    const margin = 50
-    const cardWidth = 595.28 - margin * 2
-    const cardHeight = 360
-    const cardTop = 841.89 - 100
+      // Background Container
+      const margin = 50
+      const cardWidth = 595.28 - margin * 2
+      const cardHeight = 360
+      const cardTop = 841.89 - 100
 
-    // Draw card box
-    page.drawRectangle({
-      x: margin,
-      y: cardTop - cardHeight,
-      width: cardWidth,
-      height: cardHeight,
-      color: rgb(0.08, 0.12, 0.2), // Dark Navy
-    })
-
-    // Header Title
-    page.drawText(passData.logoText || passData.organizationName || 'PASS', {
-      x: margin + 25,
-      y: cardTop - 35,
-      size: 16,
-      font: fontBold,
-      color: rgb(1, 1, 1),
-    })
-
-    if (passData.headerFields?.[0]) {
-      const hf = passData.headerFields[0]
-      page.drawText(hf.label.toUpperCase(), {
-        x: margin + cardWidth - 100,
-        y: cardTop - 25,
-        size: 9,
-        font,
-        color: rgb(0.65, 0.72, 0.8),
+      // Draw card box
+      page.drawRectangle({
+        x: margin,
+        y: cardTop - cardHeight,
+        width: cardWidth,
+        height: cardHeight,
+        color: rgb(0.08, 0.12, 0.2), // Dark Navy
       })
-      page.drawText(hf.value, {
-        x: margin + cardWidth - 100,
-        y: cardTop - 40,
-        size: 14,
-        font: fontBold,
-        color: rgb(1, 1, 1),
-      })
-    }
 
-    // Primary Fields (e.g. JFK -> LHR)
-    if (passData.primaryFields && passData.primaryFields.length > 0) {
-      const p1 = passData.primaryFields[0]
-      page.drawText(p1.label.toUpperCase(), {
+      // Header Title
+      page.drawText(toWinAnsiSafeText(passData.logoText || passData.organizationName || 'PASS'), {
         x: margin + 25,
-        y: cardTop - 85,
-        size: 10,
-        font,
-        color: rgb(0.65, 0.72, 0.8),
-      })
-      page.drawText(p1.value, {
-        x: margin + 25,
-        y: cardTop - 120,
-        size: 28,
+        y: cardTop - 35,
+        size: 16,
         font: fontBold,
         color: rgb(1, 1, 1),
       })
 
-      if (passData.primaryFields.length > 1) {
-        const p2 = passData.primaryFields[1]
-        page.drawText(p2.label.toUpperCase(), {
-          x: margin + 200,
+      if (passData.headerFields?.[0]) {
+        const hf = passData.headerFields[0]
+        page.drawText(toWinAnsiSafeText(formatPassFieldLabel(hf.label)), {
+          x: margin + cardWidth - 100,
+          y: cardTop - 25,
+          size: 9,
+          font,
+          color: rgb(0.65, 0.72, 0.8),
+        })
+        page.drawText(toWinAnsiSafeText(hf.value), {
+          x: margin + cardWidth - 100,
+          y: cardTop - 40,
+          size: 14,
+          font: fontBold,
+          color: rgb(1, 1, 1),
+        })
+      }
+
+      // Primary Fields (e.g. JFK -> LHR)
+      if (passData.primaryFields && passData.primaryFields.length > 0) {
+        const p1 = passData.primaryFields[0]
+        page.drawText(toWinAnsiSafeText(formatPassFieldLabel(p1.label)), {
+          x: margin + 25,
           y: cardTop - 85,
           size: 10,
           font,
-        color: rgb(0.65, 0.72, 0.8),
+          color: rgb(0.65, 0.72, 0.8),
         })
-        page.drawText(p2.value, {
-          x: margin + 200,
+        page.drawText(toWinAnsiSafeText(p1.value), {
+          x: margin + 25,
           y: cardTop - 120,
           size: 28,
           font: fontBold,
           color: rgb(1, 1, 1),
         })
+
+        if (passData.primaryFields.length > 1) {
+          const p2 = passData.primaryFields[1]
+          page.drawText(toWinAnsiSafeText(formatPassFieldLabel(p2.label)), {
+            x: margin + 200,
+            y: cardTop - 85,
+            size: 10,
+            font,
+            color: rgb(0.65, 0.72, 0.8),
+          })
+          page.drawText(toWinAnsiSafeText(p2.value), {
+            x: margin + 200,
+            y: cardTop - 120,
+            size: 28,
+            font: fontBold,
+            color: rgb(1, 1, 1),
+          })
+        }
       }
-    }
 
-    // Secondary & Auxiliary Fields
-    let yPos = cardTop - 170
-    if (passData.secondaryFields) {
-      let xPos = margin + 25
-      passData.secondaryFields.forEach((sf) => {
-        page.drawText(sf.label.toUpperCase(), { x: xPos, y: yPos, size: 9, font, color: rgb(0.65, 0.72, 0.8) })
-        page.drawText(sf.value, { x: xPos, y: yPos - 16, size: 12, font: fontBold, color: rgb(1, 1, 1) })
-        xPos += 140
-      })
-    }
-
-    yPos -= 50
-    if (passData.auxiliaryFields) {
-      let xPos = margin + 25
-      passData.auxiliaryFields.forEach((af) => {
-        page.drawText(af.label.toUpperCase(), { x: xPos, y: yPos, size: 9, font, color: rgb(0.65, 0.72, 0.8) })
-        page.drawText(af.value, { x: xPos, y: yPos - 16, size: 12, font: fontBold, color: rgb(1, 1, 1) })
-        xPos += 110
-      })
-    }
-
-    // Barcode Embed
-    if (qrCodeUrl && qrCodeUrl.includes(',')) {
-      const base64Data = qrCodeUrl.split(',')[1]
-      const binaryString = atob(base64Data)
-      const qrBytes = new Uint8Array(binaryString.length)
-      for (let i = 0; i < binaryString.length; i++) {
-        qrBytes[i] = binaryString.charCodeAt(i)
+      // Secondary & Auxiliary Fields
+      let yPos = cardTop - 170
+      if (passData.secondaryFields) {
+        let xPos = margin + 25
+        passData.secondaryFields.forEach((sf) => {
+          page.drawText(toWinAnsiSafeText(formatPassFieldLabel(sf.label)), { x: xPos, y: yPos, size: 9, font, color: rgb(0.65, 0.72, 0.8) })
+          page.drawText(toWinAnsiSafeText(sf.value), { x: xPos, y: yPos - 16, size: 12, font: fontBold, color: rgb(1, 1, 1) })
+          xPos += 140
+        })
       }
-      const qrImage = await pdfDoc.embedPng(qrBytes)
-      page.drawImage(qrImage, {
-        x: margin + cardWidth / 2 - 45,
-        y: cardTop - cardHeight + 25,
-        width: 90,
-        height: 90,
+
+      yPos -= 50
+      if (passData.auxiliaryFields) {
+        let xPos = margin + 25
+        passData.auxiliaryFields.forEach((af) => {
+          page.drawText(toWinAnsiSafeText(formatPassFieldLabel(af.label)), { x: xPos, y: yPos, size: 9, font, color: rgb(0.65, 0.72, 0.8) })
+          page.drawText(toWinAnsiSafeText(af.value), { x: xPos, y: yPos - 16, size: 12, font: fontBold, color: rgb(1, 1, 1) })
+          xPos += 110
+        })
+      }
+
+      // Barcode Embed
+      if (qrCodeUrl && qrCodeUrl.includes(',')) {
+        const base64Data = qrCodeUrl.split(',')[1]
+        const binaryString = atob(base64Data)
+        const qrBytes = new Uint8Array(binaryString.length)
+        for (let i = 0; i < binaryString.length; i++) {
+          qrBytes[i] = binaryString.charCodeAt(i)
+        }
+        const qrImage = await pdfDoc.embedPng(qrBytes)
+        page.drawImage(qrImage, {
+          x: margin + cardWidth / 2 - 45,
+          y: cardTop - cardHeight + 25,
+          width: 90,
+          height: 90,
+        })
+      }
+
+      // Printable Cut Border Notice
+      page.drawText('Printable Physical Pass * Generated with QUBNEXA PKPASS Converter', {
+        x: margin,
+        y: cardTop - cardHeight - 30,
+        size: 9,
+        font,
+        color: rgb(0.4, 0.4, 0.4),
       })
+
+      const pdfBytes = await pdfDoc.save()
+      const blob = new Blob([new Uint8Array(pdfBytes).buffer as ArrayBuffer], { type: 'application/pdf' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `${(passData.serialNumber || 'pass').replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      setTimeout(() => URL.revokeObjectURL(url), 1500)
+    } catch (err) {
+      setUploadError(err instanceof Error ? `Failed to generate printable PDF: ${err.message}` : 'Failed to generate printable PDF.')
     }
-
-    // Printable Cut Border Notice
-    page.drawText('Printable Physical Pass • Generated with QUBNEXA PKPASS Converter', {
-      x: margin,
-      y: cardTop - cardHeight - 30,
-      size: 9,
-      font,
-      color: rgb(0.4, 0.4, 0.4),
-    })
-
-    const pdfBytes = await pdfDoc.save()
-    const blob = new Blob([new Uint8Array(pdfBytes).buffer as ArrayBuffer], { type: 'application/pdf' })
-    const link = document.createElement('a')
-    link.href = URL.createObjectURL(blob)
-    link.download = `${passData.serialNumber || 'pass'}.pdf`
-    link.click()
   }
 
   return (

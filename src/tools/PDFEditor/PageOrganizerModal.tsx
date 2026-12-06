@@ -33,6 +33,7 @@ import {
   type LoadedPdfResult,
 } from './pdfEngine'
 import { imagesToPdfBytes } from './pdfUtilitiesEngine'
+import { destroyPdfDocSafely } from './pdfSecurityAndValidation'
 
 interface PageOrganizerModalProps {
   isOpen: boolean
@@ -81,11 +82,37 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   const imagePagesInputRef = useRef<HTMLInputElement | null>(null)
   const [insertedFile, setInsertedFile] = useState<File | null>(null)
   const [insertedLoadedResult, setInsertedLoadedResult] = useState<LoadedPdfResult | null>(null)
+  const insertedLoadedResultRef = useRef<LoadedPdfResult | null>(null)
   const [insertedFilePageCount, setInsertedFilePageCount] = useState<number>(0)
   const [insertPassword, setInsertPassword] = useState<string>('')
   const [insertNeedsPassword, setInsertNeedsPassword] = useState<boolean>(false)
   const [insertPageRange, setInsertPageRange] = useState<string>('all')
   const [insertPdfPos, setInsertPdfPos] = useState<'after' | 'before' | 'start' | 'end'>('after')
+
+  const insertRequestIdRef = useRef(0)
+  const isMountedRef = useRef(true)
+
+  const releasePendingInsertDoc = useCallback(() => {
+    const pending = insertedLoadedResultRef.current
+    insertedLoadedResultRef.current = null
+    setInsertedLoadedResult(null)
+    if (pending) {
+      void destroyPdfDocSafely(pending.pdfDoc, pending.sourceDocs)
+    }
+  }, [])
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      insertRequestIdRef.current += 1
+      if (insertedLoadedResultRef.current) {
+        const pending = insertedLoadedResultRef.current
+        insertedLoadedResultRef.current = null
+        void destroyPdfDocSafely(pending.pdfDoc, pending.sourceDocs)
+      }
+    }
+  }, [])
 
   // Dialog State: Merge PDFs
   const mergeFileInputRef = useRef<HTMLInputElement | null>(null)
@@ -103,16 +130,23 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
         e.preventDefault()
         e.stopPropagation()
         if (activeDialog !== 'none') {
+          if (activeDialog === 'insertPdf') {
+            insertRequestIdRef.current += 1
+            releasePendingInsertDoc()
+            setInsertedFile(null)
+          }
           setActiveDialog('none')
           setDialogError(null)
         } else {
+          insertRequestIdRef.current += 1
+          releasePendingInsertDoc()
           onClose()
         }
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isOpen, activeDialog, onClose])
+  }, [isOpen, activeDialog, onClose, releasePendingInsertDoc])
 
   // Map old indices to new indices during page reordering
   const reorderAnns = useCallback(
@@ -323,12 +357,19 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
 
   // 2. INSERT PDF PAGES
   const analyzeInsertFile = async (file: File, password?: string) => {
+    const requestId = ++insertRequestIdRef.current
     try {
       setIsProcessing(true)
       setProcessingMessage('Analyzing PDF file...')
       setDialogError(null)
 
+      releasePendingInsertDoc()
       const result = await loadPdfData(file, password)
+      if (!isMountedRef.current || requestId !== insertRequestIdRef.current) {
+        void destroyPdfDocSafely(result.pdfDoc, result.sourceDocs)
+        return
+      }
+      insertedLoadedResultRef.current = result
       setInsertedFile(file)
       setInsertedLoadedResult(result)
       setInsertedFilePageCount(result.pages.length)
@@ -336,6 +377,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       setInsertNeedsPassword(false)
       setInsertPassword('')
     } catch (err) {
+      if (!isMountedRef.current || requestId !== insertRequestIdRef.current) return
       if (err instanceof PasswordRequiredError) {
         setInsertedFile(file)
         setInsertedLoadedResult(null)
@@ -345,7 +387,9 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
         setDialogError(err instanceof Error ? err.message : 'Could not load this PDF file.')
       }
     } finally {
-      setIsProcessing(false)
+      if (isMountedRef.current && requestId === insertRequestIdRef.current) {
+        setIsProcessing(false)
+      }
     }
   }
 
@@ -397,24 +441,26 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
 
   const handleExecuteInsertPdf = async () => {
     if (!insertedFile) return
+    const requestId = ++insertRequestIdRef.current
     setIsProcessing(true)
     setProcessingMessage('Inserting pages...')
     setDialogError(null)
 
     try {
       const result = insertedLoadedResult || (await loadPdfData(insertedFile, insertPassword || undefined))
+      if (!isMountedRef.current || requestId !== insertRequestIdRef.current) {
+        if (!insertedLoadedResult) {
+          void destroyPdfDocSafely(result.pdfDoc, result.sourceDocs)
+        }
+        return
+      }
+      if (!insertedLoadedResultRef.current) {
+        insertedLoadedResultRef.current = result
+        setInsertedLoadedResult(result)
+      }
       const docId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
 
-      if (onRegisterSourceDoc) {
-        onRegisterSourceDoc({
-          id: docId,
-          name: insertedFile.name,
-          pdfDoc: result.pdfDoc,
-          arrayBuffer: result.arrayBuffer,
-        })
-      }
-
-      // Parse page range
+      // Parse page range before registering document into parent sourceDocs
       const selectedPageIndices: number[] = []
       if (insertPageRange.trim().toLowerCase() === 'all') {
         for (let i = 0; i < result.pages.length; i++) selectedPageIndices.push(i)
@@ -443,8 +489,17 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       const uniqueIndices = [...new Set(selectedPageIndices)].sort((a, b) => a - b)
       if (uniqueIndices.length === 0) {
         setDialogError('Please specify valid pages to insert (e.g. 1-3).')
-        setIsProcessing(false)
         return
+      }
+
+      if (onRegisterSourceDoc) {
+        onRegisterSourceDoc({
+          id: docId,
+          name: insertedFile.name,
+          pdfDoc: result.pdfDoc,
+          arrayBuffer: result.arrayBuffer,
+          hasUnrecoverableEncryption: result.documentInfo?.hasUnrecoverableEncryption,
+        })
       }
 
       const insertedItems: PDFPageItem[] = uniqueIndices.map((pIdx) => ({
@@ -473,16 +528,25 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       onUpdatePagesAndAnnotations(newPages, newAnns)
       setSelectedIndices(insertedItems.map((_, i) => insertIdx + i))
       onSelectPage(insertIdx)
+      insertedLoadedResultRef.current = null
       setActiveDialog('none')
       setInsertedFile(null)
       setInsertedLoadedResult(null)
       setInsertNeedsPassword(false)
       setInsertPassword('')
     } catch (err) {
+      if (!isMountedRef.current || requestId !== insertRequestIdRef.current) return
       console.error(err)
-      setDialogError('Failed to insert pages from the PDF document.')
+      if (err instanceof PasswordRequiredError) {
+        setInsertNeedsPassword(true)
+        setDialogError(err.message)
+      } else {
+        setDialogError(err instanceof Error ? err.message : 'Failed to insert pages from the PDF document.')
+      }
     } finally {
-      setIsProcessing(false)
+      if (isMountedRef.current && requestId === insertRequestIdRef.current) {
+        setIsProcessing(false)
+      }
     }
   }
 
@@ -501,6 +565,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
     setProcessingMessage('Merging PDF documents in memory...')
     setDialogError(null)
 
+    const stagedDocs: { docId: string; name: string; result: LoadedPdfResult }[] = []
     try {
       let combinedPages = [...pages]
       let combinedAnns = [...annotations]
@@ -510,13 +575,18 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
         setProcessingMessage(`Merging "${file.name}" (${f + 1} of ${mergeFiles.length})...`)
         const result = await loadPdfData(file)
         const docId = `doc-merge-${Date.now()}-${f}-${Math.random().toString(36).slice(2, 6)}`
+        stagedDocs.push({ docId, name: file.name, result })
+      }
 
+      for (let f = 0; f < stagedDocs.length; f++) {
+        const { docId, name, result } = stagedDocs[f]
         if (onRegisterSourceDoc) {
           onRegisterSourceDoc({
             id: docId,
-            name: file.name,
+            name,
             pdfDoc: result.pdfDoc,
             arrayBuffer: result.arrayBuffer,
+            hasUnrecoverableEncryption: result.documentInfo?.hasUnrecoverableEncryption,
           })
         }
 
@@ -536,6 +606,9 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       setActiveDialog('none')
       setMergeFiles([])
     } catch (err) {
+      for (const staged of stagedDocs) {
+        void destroyPdfDocSafely(staged.result.pdfDoc, staged.result.sourceDocs)
+      }
       console.error(err)
       setDialogError(
         err instanceof PasswordRequiredError
@@ -638,7 +711,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       setActiveDialog('none')
     } catch (err) {
       console.error(err)
-      setDialogError('Failed to split PDF. Please check page range inputs.')
+      setDialogError(err instanceof Error ? err.message : 'Failed to split PDF. Please check page range inputs.')
     } finally {
       setIsProcessing(false)
     }
@@ -1110,7 +1183,12 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveDialog('none')}
+                  onClick={() => {
+                    insertRequestIdRef.current += 1
+                    releasePendingInsertDoc()
+                    setInsertedFile(null)
+                    setActiveDialog('none')
+                  }}
                   className="p-1 text-slate-400 hover:text-slate-600"
                 >
                   <X className="h-5 w-5" />
@@ -1222,7 +1300,12 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveDialog('none')}
+                  onClick={() => {
+                    insertRequestIdRef.current += 1
+                    releasePendingInsertDoc()
+                    setInsertedFile(null)
+                    setActiveDialog('none')
+                  }}
                   className="p-1 text-slate-400 hover:text-slate-600"
                 >
                   <X className="h-5 w-5" />
@@ -1273,6 +1356,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        releasePendingInsertDoc()
                         setInsertedFile(null)
                         setInsertedFilePageCount(0)
                       }}
@@ -1347,6 +1431,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    releasePendingInsertDoc()
                     setActiveDialog('none')
                     setInsertedFile(null)
                   }}
@@ -1357,7 +1442,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                 <button
                   type="button"
                   onClick={handleExecuteInsertPdf}
-                  disabled={!insertedFile || isProcessing}
+                  disabled={!insertedFile || isProcessing || (insertNeedsPassword && !insertPassword.trim())}
                   className="px-4 py-2 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white shadow-sm"
                 >
                   Insert Pages
@@ -1378,7 +1463,12 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveDialog('none')}
+                  onClick={() => {
+                    insertRequestIdRef.current += 1
+                    releasePendingInsertDoc()
+                    setInsertedFile(null)
+                    setActiveDialog('none')
+                  }}
                   className="p-1 text-slate-400 hover:text-slate-600"
                 >
                   <X className="h-5 w-5" />
@@ -1476,7 +1566,12 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveDialog('none')}
+                  onClick={() => {
+                    insertRequestIdRef.current += 1
+                    releasePendingInsertDoc()
+                    setInsertedFile(null)
+                    setActiveDialog('none')
+                  }}
                   className="p-1 text-slate-400 hover:text-slate-600"
                 >
                   <X className="h-5 w-5" />
@@ -1652,9 +1747,31 @@ const PageThumbnail: React.FC<{
   originalArrayBuffer: ArrayBuffer
 }> = ({ page, sourceDocs }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [isVisible, setIsVisible] = useState(false)
   const [rendered, setRendered] = useState(false)
 
   useEffect(() => {
+    const el = containerRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setIsVisible(true)
+      return
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIsVisible(true)
+          observer.disconnect()
+        }
+      },
+      { rootMargin: '220px' }
+    )
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (!isVisible) return
     let cancelled = false
     const canvas = canvasRef.current
     if (!canvas) return
@@ -1702,10 +1819,10 @@ const PageThumbnail: React.FC<{
     return () => {
       cancelled = true
     }
-  }, [page, sourceDocs])
+  }, [isVisible, page, sourceDocs])
 
   return (
-    <div className="relative flex items-center justify-center w-full h-full">
+    <div ref={containerRef} className="relative flex items-center justify-center w-full h-full">
       <canvas
         ref={canvasRef}
         className="max-w-full max-h-full object-contain shadow-xs bg-white rounded-xs"

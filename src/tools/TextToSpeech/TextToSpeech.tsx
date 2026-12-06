@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
+import { useLocation } from 'react-router-dom'
 import {
   Play,
   Pause,
@@ -50,9 +51,18 @@ import {
 } from './services/VoiceDiscovery'
 import { revokeSpeechAudioUrl } from '../../utils/wavAudioGenerator'
 
+const MAX_CHARACTERS = 5000
+
+const DEFAULT_TTS_SAMPLE_TEXT =
+  'Welcome to QUBNEXA! This advanced text-to-speech studio turns your typed or pasted text into clear, natural spoken audio directly inside your web browser. Try adjusting the voice, playback speed, pitch, and volume controls below.'
+
 export const TextToSpeech: React.FC = () => {
-  const [text, setText] = useState<string>(
-    'Welcome to QUBNEXA! This advanced text-to-speech studio turns your typed or pasted text into clear, natural spoken audio directly inside your web browser. Try adjusting the voice, playback speed, pitch, and volume controls below.'
+  const location = useLocation()
+  const incomingStateText = (location.state as { text?: unknown } | null)?.text
+  const [text, setText] = useState<string>(() =>
+    typeof incomingStateText === 'string' && incomingStateText.trim()
+      ? incomingStateText.slice(0, MAX_CHARACTERS)
+      : DEFAULT_TTS_SAMPLE_TEXT
   )
 
   const isBrowserTtsSupported =
@@ -98,8 +108,43 @@ export const TextToSpeech: React.FC = () => {
   const [generatedAudio, setGeneratedAudio] = useState<GeneratedAudioOutput | null>(null)
   const [neuralProgress, setNeuralProgress] = useState<{ stage: string; percent: number; detail?: string } | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const generatedAudioUrlRef = useRef<string | null>(null)
+  const isMountedRef = useRef(true)
+  const downloadAbortControllerRef = useRef<AbortController | null>(null)
+  const downloadSessionIdRef = useRef(0)
+  const lastConsumedIncomingTextRef = useRef<string | null>(
+    typeof incomingStateText === 'string' && incomingStateText.trim() ? incomingStateText : null
+  )
 
-  const MAX_CHARACTERS = 5000
+  useEffect(() => {
+    generatedAudioUrlRef.current = generatedAudio?.url ?? null
+  }, [generatedAudio])
+
+  useEffect(() => {
+    if (
+      typeof incomingStateText === 'string' &&
+      incomingStateText.trim() &&
+      incomingStateText !== lastConsumedIncomingTextRef.current
+    ) {
+      lastConsumedIncomingTextRef.current = incomingStateText
+      setText(incomingStateText.slice(0, MAX_CHARACTERS))
+    }
+  }, [incomingStateText])
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      downloadSessionIdRef.current += 1
+      downloadAbortControllerRef.current?.abort()
+      downloadAbortControllerRef.current = null
+      ttsManager.stop()
+      if (generatedAudioUrlRef.current) {
+        revokeSpeechAudioUrl(generatedAudioUrlRef.current)
+        generatedAudioUrlRef.current = null
+      }
+    }
+  }, [ttsManager])
 
   // Detect language and script from input text
   const detectedLang: DetectedLanguage | null = useMemo(() => {
@@ -394,10 +439,15 @@ export const TextToSpeech: React.FC = () => {
   }
 
   const handleStop = () => {
+    downloadSessionIdRef.current += 1
+    downloadAbortControllerRef.current?.abort()
+    downloadAbortControllerRef.current = null
     ttsManager.stop()
     setIsSpeaking(false)
     setIsPaused(false)
     setIsPreviewing(false)
+    setIsGeneratingAudio(false)
+    setNeuralProgress(null)
     setProgressInfo(null)
   }
 
@@ -524,6 +574,11 @@ export const TextToSpeech: React.FC = () => {
       return
     }
 
+    const sessionId = ++downloadSessionIdRef.current
+    downloadAbortControllerRef.current?.abort()
+    const controller = new AbortController()
+    downloadAbortControllerRef.current = controller
+
     try {
       setIsGeneratingAudio(true)
       setNeuralProgress({ stage: 'Initializing audio synthesis...', percent: 5 })
@@ -541,8 +596,18 @@ export const TextToSpeech: React.FC = () => {
           pitch,
           volume,
         },
-        (prog) => setNeuralProgress(prog)
+        (prog) => {
+          if (isMountedRef.current && sessionId === downloadSessionIdRef.current) {
+            setNeuralProgress(prog)
+          }
+        },
+        controller.signal
       )
+
+      if (!isMountedRef.current || sessionId !== downloadSessionIdRef.current || controller.signal.aborted) {
+        revokeSpeechAudioUrl(result.url)
+        return
+      }
 
       setGeneratedAudio(result)
 
@@ -554,11 +619,18 @@ export const TextToSpeech: React.FC = () => {
       anchor.click()
       document.body.removeChild(anchor)
     } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
+      if (!isMountedRef.current || sessionId !== downloadSessionIdRef.current) return
       const msg = err instanceof Error ? err.message : 'Failed to generate audio file.'
       setErrorMessage(msg)
     } finally {
-      setIsGeneratingAudio(false)
-      setNeuralProgress(null)
+      if (downloadAbortControllerRef.current === controller) {
+        downloadAbortControllerRef.current = null
+      }
+      if (isMountedRef.current && sessionId === downloadSessionIdRef.current) {
+        setIsGeneratingAudio(false)
+        setNeuralProgress(null)
+      }
     }
   }
 

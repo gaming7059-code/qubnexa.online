@@ -32,6 +32,9 @@ export class CloudNeuralTTSProvider implements TTSProvider {
   readonly requiresNetwork = true
 
   private currentAudio: HTMLAudioElement | null = null
+  private abortController: AbortController | null = null
+  private downloadAbortController: AbortController | null = null
+  private activeObjectUrl: string | null = null
 
   static getConfig(): StoredCloudConfig | null {
     try {
@@ -143,9 +146,15 @@ export class CloudNeuralTTSProvider implements TTSProvider {
     if (!config?.apiKey) {
       throw new Error('Please configure your private OpenAI or ElevenLabs API key in Cloud Settings.')
     }
+    if (text.trim().length > 4000) {
+      throw new Error('Cloud Studio supports up to 4,000 characters per request. Please shorten the text.')
+    }
+
+    this.stop()
+    const controller = new AbortController()
+    this.abortController = controller
 
     try {
-      this.stop()
       callbacks.onStart?.()
 
       callbacks.onProgress?.({
@@ -169,6 +178,7 @@ export class CloudNeuralTTSProvider implements TTSProvider {
           voice: voiceName,
           speed: options.rate,
         }),
+        signal: controller.signal,
       })
 
       if (!response.ok) {
@@ -184,27 +194,37 @@ export class CloudNeuralTTSProvider implements TTSProvider {
       })
 
       const blob = await response.blob()
+      if (controller.signal.aborted) return
+
       const url = URL.createObjectURL(blob)
       const audio = new Audio(url)
       this.currentAudio = audio
+      this.activeObjectUrl = url
       audio.volume = options.volume
 
       audio.onended = () => {
         URL.revokeObjectURL(url)
+        if (this.activeObjectUrl === url) this.activeObjectUrl = null
         this.currentAudio = null
         callbacks.onEnd?.()
       }
 
       audio.onerror = () => {
         URL.revokeObjectURL(url)
+        if (this.activeObjectUrl === url) this.activeObjectUrl = null
         this.currentAudio = null
         callbacks.onError?.(new Error('Cloud audio playback failed.'))
       }
 
       await audio.play()
     } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
       const error = err instanceof Error ? err : new Error(String(err))
       callbacks.onError?.(error)
+    } finally {
+      if (this.abortController === controller) {
+        this.abortController = null
+      }
     }
   }
 
@@ -216,15 +236,30 @@ export class CloudNeuralTTSProvider implements TTSProvider {
 
   resume(): void {
     if (this.currentAudio && this.currentAudio.paused) {
-      this.currentAudio.play()
+      this.currentAudio.play().catch(console.error)
     }
   }
 
   stop(): void {
+    if (this.abortController) {
+      this.abortController.abort()
+      this.abortController = null
+    }
+    if (this.downloadAbortController) {
+      this.downloadAbortController.abort()
+      this.downloadAbortController = null
+    }
     if (this.currentAudio) {
+      this.currentAudio.onended = null
+      this.currentAudio.onerror = null
       this.currentAudio.pause()
       this.currentAudio.currentTime = 0
+      this.currentAudio.removeAttribute('src')
       this.currentAudio = null
+    }
+    if (this.activeObjectUrl) {
+      URL.revokeObjectURL(this.activeObjectUrl)
+      this.activeObjectUrl = null
     }
   }
 
@@ -244,52 +279,76 @@ export class CloudNeuralTTSProvider implements TTSProvider {
   async downloadAudio(
     text: string,
     options: TTSPlaybackOptions,
-    onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void
+    onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void,
+    signal?: AbortSignal
   ): Promise<GeneratedAudioOutput> {
     const config = CloudNeuralTTSProvider.getConfig()
     if (!config?.apiKey) {
       throw new Error('Please configure your private OpenAI or ElevenLabs API key in Cloud Settings.')
     }
-
-    onProgress?.({ stage: 'Sending text to Cloud Neural API...', percent: 20 })
-
-    const voiceName = options.voiceId.replace('openai-', '') || 'alloy'
-
-    const response = await fetch('https://api.openai.com/v1/audio/speech', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${config.apiKey.trim()}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'tts-1',
-        input: text.slice(0, 4000),
-        voice: voiceName,
-        speed: options.rate,
-      }),
-    })
-
-    if (!response.ok) {
-      const errorBody = await response.text()
-      throw new Error(`Cloud API error (${response.status}): ${errorBody}`)
+    if (text.trim().length > 4000) {
+      throw new Error('Cloud Studio supports up to 4,000 characters per request. Please shorten the text.')
+    }
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
     }
 
-    onProgress?.({ stage: 'Receiving high-fidelity MP3 stream...', percent: 80 })
+    this.downloadAbortController?.abort()
+    const controller = new AbortController()
+    this.downloadAbortController = controller
+    const onExternalAbort = () => controller.abort()
+    signal?.addEventListener('abort', onExternalAbort, { once: true })
 
-    const blob = await response.blob()
-    const url = URL.createObjectURL(blob)
-    const timestamp = Date.now()
+    try {
+      onProgress?.({ stage: 'Sending text to Cloud Neural API...', percent: 20 })
 
-    onProgress?.({ stage: 'Audio ready for download!', percent: 100 })
+      const voiceName = options.voiceId.replace('openai-', '') || 'alloy'
 
-    return {
-      blob,
-      url,
-      filename: `qubnexa-cloud-${voiceName}-${timestamp}.mp3`,
-      durationSeconds: 0,
-      sizeBytes: blob.size,
-      sampleRate: 24000,
-      format: 'audio/mp3',
+      const response = await fetch('https://api.openai.com/v1/audio/speech', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${config.apiKey.trim()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'tts-1',
+          input: text.slice(0, 4000),
+          voice: voiceName,
+          speed: options.rate,
+        }),
+        signal: controller.signal,
+      })
+
+      if (!response.ok) {
+        const errorBody = await response.text()
+        throw new Error(`Cloud API error (${response.status}): ${errorBody}`)
+      }
+
+      onProgress?.({ stage: 'Receiving high-fidelity MP3 stream...', percent: 80 })
+
+      const blob = await response.blob()
+      if (controller.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      const url = URL.createObjectURL(blob)
+      const timestamp = Date.now()
+
+      onProgress?.({ stage: 'Audio ready for download!', percent: 100 })
+
+      return {
+        blob,
+        url,
+        filename: `qubnexa-cloud-${voiceName}-${timestamp}.mp3`,
+        durationSeconds: 0,
+        sizeBytes: blob.size,
+        sampleRate: 24000,
+        format: 'audio/mp3',
+      }
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort)
+      if (this.downloadAbortController === controller) {
+        this.downloadAbortController = null
+      }
     }
   }
 }

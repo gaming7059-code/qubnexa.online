@@ -22,6 +22,7 @@ import {
   type SupportedMimeType,
   validateImageFile,
   clampDimension,
+  clampDimensionsToPixelBudget,
   calculateHeightFromWidth,
   calculateWidthFromHeight,
   formatBytes,
@@ -84,16 +85,28 @@ export const ImageResizer: React.FC = () => {
       }
 
       renderTimeoutRef.current = window.setTimeout(() => {
+        const canvas = document.createElement('canvas')
         try {
           const img = loadedImageRef.current
-          if (!img) return
+          if (!img) {
+            setIsProcessing(false)
+            return
+          }
 
-          const canvas = document.createElement('canvas')
-          canvas.width = width
-          canvas.height = height
+          const budgeted = clampDimensionsToPixelBudget(width, height)
+          if (budgeted.wasClamped) {
+            setErrorMessage(
+              `Output scaled to ${budgeted.width}×${budgeted.height} to stay within the 16 MP browser canvas safety limit.`
+            )
+          }
+
+          canvas.width = budgeted.width
+          canvas.height = budgeted.height
 
           const ctx = canvas.getContext('2d')
           if (!ctx) {
+            canvas.width = 0
+            canvas.height = 0
             setErrorMessage('Unable to initialize canvas context for resizing.')
             setIsProcessing(false)
             return
@@ -101,12 +114,14 @@ export const ImageResizer: React.FC = () => {
 
           ctx.imageSmoothingEnabled = true
           ctx.imageSmoothingQuality = 'high'
-          ctx.drawImage(img, 0, 0, width, height)
+          ctx.drawImage(img, 0, 0, budgeted.width, budgeted.height)
 
           const exportQuality = format === 'image/png' ? undefined : qual / 100
 
           canvas.toBlob(
             (blob) => {
+              canvas.width = 0
+              canvas.height = 0
               if (!blob) {
                 setErrorMessage('Failed to generate resized image blob.')
                 setIsProcessing(false)
@@ -127,6 +142,8 @@ export const ImageResizer: React.FC = () => {
             exportQuality,
           )
         } catch {
+          canvas.width = 0
+          canvas.height = 0
           setErrorMessage('An error occurred during canvas processing.')
           setIsProcessing(false)
         }
@@ -160,11 +177,12 @@ export const ImageResizer: React.FC = () => {
         loadedImageRef.current = img
         const w = img.naturalWidth
         const h = img.naturalHeight
+        const budgeted = clampDimensionsToPixelBudget(w, h)
 
         setOriginalWidth(w)
         setOriginalHeight(h)
-        setTargetWidth(w)
-        setTargetHeight(h)
+        setTargetWidth(budgeted.width)
+        setTargetHeight(budgeted.height)
         setActivePresetId(null)
         setMaintainAspectRatio(true)
 
@@ -173,11 +191,19 @@ export const ImageResizer: React.FC = () => {
           file.type === 'image/png' || file.type === 'image/webp' ? (file.type as SupportedMimeType) : 'image/jpeg'
         setOutputFormat(defaultFmt)
 
-        renderResizedImage(w, h, defaultFmt, quality)
+        renderResizedImage(budgeted.width, budgeted.height, defaultFmt, quality)
       }
 
       img.onerror = () => {
-        setErrorMessage('Failed to decode image file. The file may be corrupted.')
+        if (originalUrlRef.current === url) {
+          originalUrlRef.current = null
+        }
+        URL.revokeObjectURL(url)
+        setOriginalUrl(null)
+        setImageFile(null)
+        setOriginalSize(0)
+        loadedImageRef.current = null
+        setErrorMessage('Failed to decode image file. The file may be corrupted or unsupported.')
       }
 
       img.src = url

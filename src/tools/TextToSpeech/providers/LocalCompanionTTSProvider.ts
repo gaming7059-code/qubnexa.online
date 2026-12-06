@@ -27,6 +27,9 @@ export class LocalCompanionTTSProvider implements TTSProvider {
   readonly requiresNetwork = false // Local connection only
 
   private currentAudio: HTMLAudioElement | null = null
+  private abortController: AbortController | null = null
+  private downloadAbortController: AbortController | null = null
+  private activeObjectUrl: string | null = null
   private serverStatus: CompanionServerStatus = {
     isAvailable: false,
     url: COMPANION_URL,
@@ -145,8 +148,11 @@ export class LocalCompanionTTSProvider implements TTSProvider {
       onError?: (err: Error) => void
     }
   ): Promise<void> {
+    this.stop()
+    const controller = new AbortController()
+    this.abortController = controller
+
     try {
-      this.stop()
       callbacks.onStart?.()
 
       callbacks.onProgress?.({
@@ -166,6 +172,7 @@ export class LocalCompanionTTSProvider implements TTSProvider {
           pitch: options.pitch,
           volume: options.volume,
         }),
+        signal: controller.signal,
       })
 
       if (!resp.ok) {
@@ -181,21 +188,25 @@ export class LocalCompanionTTSProvider implements TTSProvider {
       })
 
       const blob = await resp.blob()
+      if (controller.signal.aborted) return
       const url = URL.createObjectURL(blob)
 
       const audio = new Audio(url)
       this.currentAudio = audio
+      this.activeObjectUrl = url
       audio.playbackRate = options.rate
       audio.volume = options.volume
 
       audio.onended = () => {
         URL.revokeObjectURL(url)
+        if (this.activeObjectUrl === url) this.activeObjectUrl = null
         this.currentAudio = null
         callbacks.onEnd?.()
       }
 
       audio.onerror = () => {
         URL.revokeObjectURL(url)
+        if (this.activeObjectUrl === url) this.activeObjectUrl = null
         this.currentAudio = null
         callbacks.onError?.(new Error('Audio playback failed.'))
       }
@@ -209,8 +220,13 @@ export class LocalCompanionTTSProvider implements TTSProvider {
 
       await audio.play()
     } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
       const error = err instanceof Error ? err : new Error(String(err))
       callbacks.onError?.(error)
+    } finally {
+      if (this.abortController === controller) {
+        this.abortController = null
+      }
     }
   }
 
@@ -227,10 +243,25 @@ export class LocalCompanionTTSProvider implements TTSProvider {
   }
 
   stop(): void {
+    if (this.abortController) {
+      this.abortController.abort()
+      this.abortController = null
+    }
+    if (this.downloadAbortController) {
+      this.downloadAbortController.abort()
+      this.downloadAbortController = null
+    }
     if (this.currentAudio) {
+      this.currentAudio.onended = null
+      this.currentAudio.onerror = null
       this.currentAudio.pause()
       this.currentAudio.currentTime = 0
+      this.currentAudio.removeAttribute('src')
       this.currentAudio = null
+    }
+    if (this.activeObjectUrl) {
+      URL.revokeObjectURL(this.activeObjectUrl)
+      this.activeObjectUrl = null
     }
   }
 
@@ -254,53 +285,75 @@ export class LocalCompanionTTSProvider implements TTSProvider {
   async downloadAudio(
     text: string,
     options: TTSPlaybackOptions,
-    onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void
+    onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void,
+    signal?: AbortSignal
   ): Promise<GeneratedAudioOutput> {
-    onProgress?.({
-      stage: 'Connecting to local companion neural engine...',
-      percent: 15,
-    })
-
-    const resp = await fetch(`${COMPANION_URL}/api/synthesize`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text,
-        voice: options.voiceId,
-        rate: options.rate,
-        pitch: options.pitch,
-        volume: options.volume,
-      }),
-    })
-
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({ detail: 'Failed to synthesize audio file' }))
-      throw new Error(err.detail || 'Download generation failed')
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
     }
 
-    onProgress?.({
-      stage: 'Receiving 24kHz neural audio...',
-      percent: 80,
-    })
+    this.downloadAbortController?.abort()
+    const controller = new AbortController()
+    this.downloadAbortController = controller
+    const onExternalAbort = () => controller.abort()
+    signal?.addEventListener('abort', onExternalAbort, { once: true })
 
-    const blob = await resp.blob()
-    const url = URL.createObjectURL(blob)
-    const timestamp = Date.now()
-    const filename = `qubnexa-neural-${options.voiceId}-${timestamp}.mp3`
+    try {
+      onProgress?.({
+        stage: 'Connecting to local companion neural engine...',
+        percent: 15,
+      })
 
-    onProgress?.({
-      stage: 'Complete',
-      percent: 100,
-    })
+      const resp = await fetch(`${COMPANION_URL}/api/synthesize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          voice: options.voiceId,
+          rate: options.rate,
+          pitch: options.pitch,
+          volume: options.volume,
+        }),
+        signal: controller.signal,
+      })
 
-    return {
-      blob,
-      url,
-      filename,
-      durationSeconds: 0, // Will be measured by player
-      sizeBytes: blob.size,
-      sampleRate: 24000,
-      format: 'mp3',
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ detail: 'Failed to synthesize audio file' }))
+        throw new Error(err.detail || 'Download generation failed')
+      }
+
+      onProgress?.({
+        stage: 'Receiving 24kHz neural audio...',
+        percent: 80,
+      })
+
+      const blob = await resp.blob()
+      if (controller.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      const url = URL.createObjectURL(blob)
+      const timestamp = Date.now()
+      const filename = `qubnexa-neural-${options.voiceId}-${timestamp}.mp3`
+
+      onProgress?.({
+        stage: 'Complete',
+        percent: 100,
+      })
+
+      return {
+        blob,
+        url,
+        filename,
+        durationSeconds: 0, // Will be measured by player
+        sizeBytes: blob.size,
+        sampleRate: 24000,
+        format: 'mp3',
+      }
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort)
+      if (this.downloadAbortController === controller) {
+        this.downloadAbortController = null
+      }
     }
   }
 }

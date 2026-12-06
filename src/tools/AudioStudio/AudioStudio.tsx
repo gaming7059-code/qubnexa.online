@@ -21,6 +21,10 @@ import { WaveformVisualizer } from '../../components/common/WaveformVisualizer'
 
 export type EffectPreset = 'none' | 'vocal-clean' | 'bass-boost' | 'treble-air' | 'radio-fx'
 
+const MAX_AUDIO_STUDIO_BYTES = 100 * 1024 * 1024
+const MAX_OFFLINE_RENDER_SAMPLES = 48000 * 60 * 15 * 2 // ~15m stereo 48kHz cap
+const AUDIO_STUDIO_EXT_RE = /\.(mp3|wav|m4a|ogg|webm|aac|flac)$/i
+
 export const AudioStudio: React.FC = () => {
   const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null)
   const [fileName, setFileName] = useState<string>('')
@@ -33,10 +37,13 @@ export const AudioStudio: React.FC = () => {
   const [gainLevel, setGainLevel] = useState<number>(1.0)
   const [activePreset, setActivePreset] = useState<EffectPreset>('none')
 
-  // Recording state
+  // Recording & lifecycle state
   const [isRecording, setIsRecording] = useState<boolean>(false)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const mediaStreamRef = useRef<MediaStream | null>(null)
   const recordedChunksRef = useRef<Blob[]>([])
+  const isMountedRef = useRef<boolean>(true)
+  const ownsAudioCtxRef = useRef<boolean>(false)
 
   // Web Audio graph refs
   const audioCtxRef = useRef<AudioContext | null>(null)
@@ -51,14 +58,20 @@ export const AudioStudio: React.FC = () => {
   const [exportSuccess, setExportSuccess] = useState<boolean>(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
-  // Initialize or get AudioContext
+  // Initialize or get AudioContext owned by this component
   const getAudioContext = useCallback(() => {
     if (!audioCtxRef.current) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!AudioCtx) {
+        throw new Error('Web Audio API is not supported in this browser.')
+      }
       audioCtxRef.current = new AudioCtx()
+      ownsAudioCtxRef.current = true
     }
     if (audioCtxRef.current.state === 'suspended') {
-      audioCtxRef.current.resume()
+      void audioCtxRef.current.resume().catch(() => {})
     }
     return audioCtxRef.current
   }, [])
@@ -66,6 +79,7 @@ export const AudioStudio: React.FC = () => {
   // Stop playback cleanly
   const stopPlayback = useCallback(() => {
     if (sourceNodeRef.current) {
+      sourceNodeRef.current.onended = null
       try {
         sourceNodeRef.current.stop()
         sourceNodeRef.current.disconnect()
@@ -78,15 +92,37 @@ export const AudioStudio: React.FC = () => {
       clearInterval(playbackTimerRef.current)
       playbackTimerRef.current = null
     }
-    setIsPlaying(false)
+    if (isMountedRef.current) {
+      setIsPlaying(false)
+    }
   }, [])
 
-  // Clean up on unmount
+  // Clean up playback, active mic capture, and owned AudioContext on unmount
   useEffect(() => {
+    isMountedRef.current = true
     return () => {
+      isMountedRef.current = false
       stopPlayback()
-      if (audioCtxRef.current) {
-        audioCtxRef.current.close().catch(() => {})
+      if (mediaRecorderRef.current) {
+        mediaRecorderRef.current.ondataavailable = null
+        mediaRecorderRef.current.onstop = null
+        if (mediaRecorderRef.current.state !== 'inactive') {
+          try {
+            mediaRecorderRef.current.stop()
+          } catch {
+            // Ignore recorder already stopped during unmount
+          }
+        }
+        mediaRecorderRef.current = null
+      }
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((track) => track.stop())
+        mediaStreamRef.current = null
+      }
+      if (audioCtxRef.current && ownsAudioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {})
+        audioCtxRef.current = null
+        ownsAudioCtxRef.current = false
       }
     }
   }, [stopPlayback])
@@ -94,7 +130,21 @@ export const AudioStudio: React.FC = () => {
   // Handle file upload
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
+
+    const isSupportedAudio =
+      file.type.startsWith('audio/') ||
+      (file.type === 'video/webm' && /\.webm$/i.test(file.name)) ||
+      (file.type === '' && AUDIO_STUDIO_EXT_RE.test(file.name))
+    if (!isSupportedAudio || file.size <= 0) {
+      setErrorMessage('Please upload a valid non-empty audio file (MP3, WAV, OGG, M4A, WEBM, or FLAC).')
+      return
+    }
+    if (file.size > MAX_AUDIO_STUDIO_BYTES) {
+      setErrorMessage('Audio file exceeds the 100 MB browser limit.')
+      return
+    }
 
     setErrorMessage(null)
     setExportSuccess(false)
@@ -103,14 +153,18 @@ export const AudioStudio: React.FC = () => {
     try {
       const ctx = getAudioContext()
       const arrayBuffer = await file.arrayBuffer()
+      if (!isMountedRef.current) return
       const decoded = await ctx.decodeAudioData(arrayBuffer)
+      if (!isMountedRef.current) return
       setAudioBuffer(decoded)
       setFileName(file.name)
       setDuration(decoded.duration)
       setCurrentTime(0)
       startOffsetRef.current = 0
     } catch {
-      setErrorMessage('Could not decode this audio file. Please upload an MP3, WAV, OGG, or M4A file.')
+      if (isMountedRef.current) {
+        setErrorMessage('Could not decode this audio file. Please upload an MP3, WAV, OGG, or M4A file.')
+      }
     }
   }
 
@@ -129,6 +183,11 @@ export const AudioStudio: React.FC = () => {
       stopPlayback()
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+        if (!isMountedRef.current) {
+          stream.getTracks().forEach((track) => track.stop())
+          return
+        }
+        mediaStreamRef.current = stream
         recordedChunksRef.current = []
         const recorder = new MediaRecorder(stream)
 
@@ -140,18 +199,27 @@ export const AudioStudio: React.FC = () => {
 
         recorder.onstop = async () => {
           stream.getTracks().forEach((track) => track.stop())
-          const blob = new Blob(recordedChunksRef.current, { type: 'audio/webm' })
+          if (mediaStreamRef.current === stream) {
+            mediaStreamRef.current = null
+          }
+          if (!isMountedRef.current) return
+          const mimeType = recorder.mimeType || 'audio/webm'
+          const blob = new Blob(recordedChunksRef.current, { type: mimeType })
           const arrayBuffer = await blob.arrayBuffer()
+          if (!isMountedRef.current) return
           const ctx = getAudioContext()
           try {
             const decoded = await ctx.decodeAudioData(arrayBuffer)
+            if (!isMountedRef.current) return
             setAudioBuffer(decoded)
             setFileName(`Mic_Recording_${new Date().toISOString().slice(11, 19).replace(/:/g, '-')}.wav`)
             setDuration(decoded.duration)
             setCurrentTime(0)
             startOffsetRef.current = 0
           } catch {
-            setErrorMessage('Could not process microphone recording.')
+            if (isMountedRef.current) {
+              setErrorMessage('Could not process microphone recording.')
+            }
           }
         }
 
@@ -159,7 +227,9 @@ export const AudioStudio: React.FC = () => {
         recorder.start()
         setIsRecording(true)
       } catch {
-        setErrorMessage('Microphone access was denied or is unavailable on this device.')
+        if (isMountedRef.current) {
+          setErrorMessage('Microphone access was denied or is unavailable on this device.')
+        }
       }
     }
   }
@@ -331,7 +401,7 @@ export const AudioStudio: React.FC = () => {
         sample = Math.max(-1, Math.min(1, sample))
         // Scale to 16-bit signed integer
         const intSample = sample < 0 ? sample * 0x8000 : sample * 0x7fff
-        view.setInt16(offset, intSample, true)
+        view.setInt16(offset, Math.round(intSample), true)
         offset += 2
       }
     }
@@ -357,8 +427,24 @@ export const AudioStudio: React.FC = () => {
       const sampleRate = audioBuffer.sampleRate
       const numChannels = audioBuffer.numberOfChannels
       const totalFrames = Math.ceil(renderDuration * sampleRate)
+      if (
+        !Number.isFinite(totalFrames) ||
+        totalFrames <= 0 ||
+        totalFrames * numChannels > MAX_OFFLINE_RENDER_SAMPLES
+      ) {
+        setErrorMessage('Audio render length exceeds browser offline WAV memory limits. Try a faster playback speed or shorter clip.')
+        return
+      }
 
-      const offlineCtx = new OfflineAudioContext(numChannels, totalFrames, sampleRate)
+      const OfflineAudioCtx =
+        window.OfflineAudioContext ||
+        (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext
+      if (!OfflineAudioCtx) {
+        setErrorMessage('Offline audio export is not supported in this browser.')
+        return
+      }
+
+      const offlineCtx = new OfflineAudioCtx(numChannels, totalFrames, sampleRate)
       const source = offlineCtx.createBufferSource()
       source.buffer = audioBuffer
       source.playbackRate.value = speed
@@ -403,6 +489,7 @@ export const AudioStudio: React.FC = () => {
       source.start(0)
 
       const renderedBuffer = await offlineCtx.startRendering()
+      if (!isMountedRef.current) return
       const wavBlob = encodeWAV(renderedBuffer)
 
       // Download file
@@ -414,13 +501,17 @@ export const AudioStudio: React.FC = () => {
       document.body.appendChild(a)
       a.click()
       document.body.removeChild(a)
-      URL.revokeObjectURL(url)
+      setTimeout(() => URL.revokeObjectURL(url), 1500)
 
       setExportSuccess(true)
     } catch {
-      setErrorMessage('Failed to export processed audio.')
+      if (isMountedRef.current) {
+        setErrorMessage('Failed to export processed audio.')
+      }
     } finally {
-      setIsExporting(false)
+      if (isMountedRef.current) {
+        setIsExporting(false)
+      }
     }
   }
 

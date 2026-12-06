@@ -9,13 +9,30 @@ function pdfjsAssetsPlugin(): Plugin {
     name: 'pdfjs-assets-sync',
     buildStart() {
       const targetDir = path.resolve(process.cwd(), 'public/pdfjs')
+      const sourceDir = path.resolve(process.cwd(), 'node_modules/pdfjs-dist')
+      const pkgPath = path.join(sourceDir, 'package.json')
+      if (!fs.existsSync(pkgPath)) return
+
+      const { version } = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version: string }
+      const versionMarkerPath = path.join(targetDir, '.version')
+      const syncedVersion = fs.existsSync(versionMarkerPath)
+        ? fs.readFileSync(versionMarkerPath, 'utf8').trim()
+        : ''
+
+      const requiredDirs = ['cmaps', 'standard_fonts', 'wasm', 'iccs']
+      const missingSubdirs = requiredDirs.some((d) => !fs.existsSync(path.join(targetDir, d)))
       const workerTarget = path.join(targetDir, 'pdf.worker.min.mjs')
-      if (!fs.existsSync(workerTarget)) {
+
+      if (syncedVersion !== version || missingSubdirs || !fs.existsSync(workerTarget)) {
         fs.mkdirSync(targetDir, { recursive: true })
-        const sourceDir = path.resolve(process.cwd(), 'node_modules/pdfjs-dist')
         fs.copyFileSync(path.join(sourceDir, 'build/pdf.worker.min.mjs'), workerTarget)
-        fs.cpSync(path.join(sourceDir, 'cmaps'), path.join(targetDir, 'cmaps'), { recursive: true })
-        fs.cpSync(path.join(sourceDir, 'standard_fonts'), path.join(targetDir, 'standard_fonts'), { recursive: true })
+        for (const sub of requiredDirs) {
+          const srcSub = path.join(sourceDir, sub)
+          if (fs.existsSync(srcSub)) {
+            fs.cpSync(srcSub, path.join(targetDir, sub), { recursive: true, force: true })
+          }
+        }
+        fs.writeFileSync(versionMarkerPath, `${version}\n`, 'utf8')
       }
     },
   }

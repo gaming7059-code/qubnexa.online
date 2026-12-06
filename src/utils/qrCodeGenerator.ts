@@ -1,5 +1,26 @@
 import QRCode from 'qrcode'
 
+export const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i
+export const QR_EMAIL_RE = /^[^\s@?&#/\\]+@[^\s@?&#/\\]+\.[^\s@?&#/\\]{2,}$/
+export const MAX_QR_PAYLOAD_CHARS = 2953
+
+export function isValidHexColor(hex: string): boolean {
+  return HEX_COLOR_RE.test(hex.trim())
+}
+
+export interface QrPayloadValidationResult {
+  valid: boolean
+  value: string
+  error?: string
+}
+
+function clearCanvasSafe(canvas: HTMLCanvasElement): void {
+  const ctx = canvas.getContext('2d')
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+  }
+}
+
 export type QrType = 'url' | 'text' | 'wifi' | 'email' | 'phone' | 'vcard'
 
 export type QrErrorCorrection = 'L' | 'M' | 'Q' | 'H'
@@ -46,15 +67,84 @@ function escapeWifiString(str: string): string {
 }
 
 /**
+ * Validates and normalizes an http/https QR URL while rejecting dangerous schemes, userinfo phishing, and protocol-relative forms.
+ */
+export function validateUrlPayload(url: string): QrPayloadValidationResult {
+  const trimmed = url.trim()
+  if (!trimmed) return { valid: false, value: '' }
+
+  const hasControlChars = Array.from(trimmed).some((ch) => {
+    const code = ch.charCodeAt(0)
+    return code <= 0x1f || code === 0x7f
+  })
+  if (hasControlChars) {
+    return {
+      valid: false,
+      value: '',
+      error: 'URLs cannot contain control characters or line breaks.',
+    }
+  }
+
+  if (/^\s*(?:javascript|data|vbscript|file|about|blob):/i.test(trimmed)) {
+    return {
+      valid: false,
+      value: '',
+      error: 'Blocked unsafe URL scheme. Only http:// and https:// URLs are allowed.',
+    }
+  }
+  if (trimmed.startsWith('//') || /^https?:\/\/\//i.test(trimmed)) {
+    return {
+      valid: false,
+      value: '',
+      error: 'Malformed protocol-relative or extra-slash URL is not allowed.',
+    }
+  }
+  if (/\s/.test(trimmed)) {
+    return {
+      valid: false,
+      value: '',
+      error: 'URLs cannot contain spaces or line breaks.',
+    }
+  }
+
+  const candidate = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^[a-z][a-z0-9+.-]*:/i.test(trimmed)
+    ? ''
+    : `https://${trimmed}`
+
+  if (!candidate) {
+    return {
+      valid: false,
+      value: '',
+      error: 'Unsupported URL scheme. Only http:// and https:// URLs are allowed.',
+    }
+  }
+
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.username || parsed.password) {
+      return {
+        valid: false,
+        value: '',
+        error: 'URLs containing embedded @ credentials are blocked.',
+      }
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return { valid: false, value: '', error: 'Please enter a valid http:// or https:// URL.' }
+    }
+    return { valid: true, value: candidate }
+  } catch {
+    return { valid: false, value: '', error: 'Please enter a valid http:// or https:// URL.' }
+  }
+}
+
+/**
  * Formats a valid URL payload
  */
 export function formatUrlPayload(url: string): string {
-  const trimmed = url.trim()
-  if (!trimmed) return ''
-  if (!/^https?:\/\//i.test(trimmed)) {
-    return `https://${trimmed}`
-  }
-  return trimmed
+  const result = validateUrlPayload(url)
+  return result.valid ? result.value : ''
 }
 
 /**
@@ -69,17 +159,43 @@ export function formatWifiPayload(config: WifiConfig): string {
   return `WIFI:S:${escapeWifiString(ssid.trim())};T:${enc};P:${pass};H:${h};;`
 }
 
+function stripControlChars(input: string): string {
+  return Array.from(input)
+    .map((ch) => {
+      const code = ch.charCodeAt(0)
+      return code <= 0x1f || code === 0x7f ? ' ' : ch
+    })
+    .join('')
+}
+
+/**
+ * Validates an email address and formats a mailto URI cleanly without header/query injection.
+ */
+export function validateEmailPayload(config: EmailConfig): QrPayloadValidationResult {
+  const cleanEmail = config.email.trim()
+  if (!cleanEmail) return { valid: false, value: '' }
+  if (!QR_EMAIL_RE.test(cleanEmail)) {
+    return {
+      valid: false,
+      value: '',
+      error: 'Please enter a valid email address (for example, contact@example.com).',
+    }
+  }
+  const params: string[] = []
+  const safeSubject = config.subject ? stripControlChars(config.subject).trim() : ''
+  const safeBody = config.body ? config.body.replace(/\r/g, '').trim() : ''
+  if (safeSubject) params.push(`subject=${encodeURIComponent(safeSubject)}`)
+  if (safeBody) params.push(`body=${encodeURIComponent(safeBody)}`)
+  const query = params.length > 0 ? `?${params.join('&')}` : ''
+  return { valid: true, value: `mailto:${cleanEmail}${query}` }
+}
+
 /**
  * Formats a mailto URI
  */
 export function formatEmailPayload(config: EmailConfig): string {
-  const { email, subject, body } = config
-  if (!email.trim()) return ''
-  const params: string[] = []
-  if (subject?.trim()) params.push(`subject=${encodeURIComponent(subject.trim())}`)
-  if (body?.trim()) params.push(`body=${encodeURIComponent(body.trim())}`)
-  const query = params.length > 0 ? `?${params.join('&')}` : ''
-  return `mailto:${email.trim()}${query}`
+  const result = validateEmailPayload(config)
+  return result.valid ? result.value : ''
 }
 
 /**
@@ -91,29 +207,75 @@ export function formatPhonePayload(phone: string): string {
   return `tel:${cleaned}`
 }
 
+function sanitizeVCardValue(val: string | undefined): string {
+  return stripControlChars(val ?? '').trim()
+}
+
+function escapeVCardText(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,')
+}
+
 /**
- * Formats a standard vCard 3.0 contact string
+ * Validates vCard contact fields and formats a vCard 3.0 payload with RFC 2426 delimiter escaping.
  */
-export function formatVCardPayload(card: VCardConfig): string {
-  const fn = `${card.firstName.trim()} ${card.lastName.trim()}`.trim()
-  if (!fn) return ''
+export function validateVCardPayload(card: VCardConfig): QrPayloadValidationResult {
+  const first = sanitizeVCardValue(card.firstName)
+  const last = sanitizeVCardValue(card.lastName)
+  const fn = `${first} ${last}`.trim()
+  if (!fn) return { valid: false, value: '' }
+
+  const email = sanitizeVCardValue(card.email)
+  if (email && !QR_EMAIL_RE.test(email)) {
+    return {
+      valid: false,
+      value: '',
+      error: 'Contact email must be a valid email address.',
+    }
+  }
+
+  let safeWebsite = ''
+  const rawWebsite = sanitizeVCardValue(card.website)
+  if (rawWebsite) {
+    const urlCheck = validateUrlPayload(rawWebsite)
+    if (!urlCheck.valid) {
+      return {
+        valid: false,
+        value: '',
+        error: urlCheck.error || 'Contact website must be a valid http:// or https:// URL.',
+      }
+    }
+    safeWebsite = urlCheck.value
+  }
 
   const lines = [
     'BEGIN:VCARD',
     'VERSION:3.0',
-    `N:${card.lastName.trim()};${card.firstName.trim()};;;`,
-    `FN:${fn}`,
+    `N:${escapeVCardText(last)};${escapeVCardText(first)};;;`,
+    `FN:${escapeVCardText(fn)}`,
   ]
 
-  if (card.company?.trim()) lines.push(`ORG:${card.company.trim()}`)
-  if (card.jobTitle?.trim()) lines.push(`TITLE:${card.jobTitle.trim()}`)
-  if (card.phone?.trim()) lines.push(`TEL;TYPE=CELL:${card.phone.trim()}`)
-  if (card.email?.trim()) lines.push(`EMAIL;TYPE=INTERNET:${card.email.trim()}`)
-  if (card.website?.trim()) lines.push(`URL:${formatUrlPayload(card.website.trim())}`)
-  if (card.address?.trim()) lines.push(`ADR;TYPE=WORK:;;${card.address.trim().replace(/\n/g, ', ')};;;;`)
+  const company = sanitizeVCardValue(card.company)
+  const jobTitle = sanitizeVCardValue(card.jobTitle)
+  const phone = sanitizeVCardValue(card.phone)
+  const address = sanitizeVCardValue(card.address)
+
+  if (company) lines.push(`ORG:${escapeVCardText(company)}`)
+  if (jobTitle) lines.push(`TITLE:${escapeVCardText(jobTitle)}`)
+  if (phone) lines.push(`TEL;TYPE=CELL:${escapeVCardText(phone)}`)
+  if (email) lines.push(`EMAIL;TYPE=INTERNET:${email}`)
+  if (safeWebsite) lines.push(`URL:${safeWebsite}`)
+  if (address) lines.push(`ADR;TYPE=WORK:;;${escapeVCardText(address)};;;;`)
 
   lines.push('END:VCARD')
-  return lines.join('\n')
+  return { valid: true, value: lines.join('\n') }
+}
+
+/**
+ * Formats a standard vCard 3.0 contact string
+ */
+export function formatVCardPayload(card: VCardConfig): string {
+  const result = validateVCardPayload(card)
+  return result.valid ? result.value : ''
 }
 
 /**
@@ -125,20 +287,29 @@ export async function renderQrToCanvas(
   options: QrRenderOptions
 ): Promise<void> {
   if (!text) {
-    const ctx = canvas.getContext('2d')
-    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height)
+    clearCanvasSafe(canvas)
     return
   }
 
-  await QRCode.toCanvas(canvas, text, {
-    width: options.width,
-    margin: options.margin,
-    color: {
-      dark: options.color.dark,
-      light: options.color.light,
-    },
-    errorCorrectionLevel: options.errorCorrectionLevel,
-  })
+  if (!isValidHexColor(options.color.dark) || !isValidHexColor(options.color.light)) {
+    clearCanvasSafe(canvas)
+    throw new Error('Colors must be valid 3- or 6-digit hex codes (e.g., #000000 and #FFFFFF).')
+  }
+
+  try {
+    await QRCode.toCanvas(canvas, text, {
+      width: options.width,
+      margin: options.margin,
+      color: {
+        dark: options.color.dark.trim(),
+        light: options.color.light.trim(),
+      },
+      errorCorrectionLevel: options.errorCorrectionLevel,
+    })
+  } catch (err) {
+    clearCanvasSafe(canvas)
+    throw err instanceof Error ? err : new Error('Failed to generate QR code for this input.')
+  }
 }
 
 /**
@@ -148,13 +319,16 @@ export async function generateQrSvgString(
   text: string,
   options: QrRenderOptions
 ): Promise<string> {
+  if (!isValidHexColor(options.color.dark) || !isValidHexColor(options.color.light)) {
+    throw new Error('Colors must be valid 3- or 6-digit hex codes (e.g., #000000 and #FFFFFF).')
+  }
   return await QRCode.toString(text, {
     type: 'svg',
     width: options.width,
     margin: options.margin,
     color: {
-      dark: options.color.dark,
-      light: options.color.light,
+      dark: options.color.dark.trim(),
+      light: options.color.light.trim(),
     },
     errorCorrectionLevel: options.errorCorrectionLevel,
   })

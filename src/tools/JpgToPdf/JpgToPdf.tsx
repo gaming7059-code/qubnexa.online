@@ -44,14 +44,26 @@ export const JpgToPdf: React.FC = () => {
   const [draggedItemIndex, setDraggedItemIndex] = useState<number | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const isMountedRef = useRef(true)
+  const imagesRef = useRef<UploadedImage[]>([])
+  const downloadUrlRef = useRef<string | null>(null)
 
-  // Clean up object URLs on unmount
+  useEffect(() => {
+    imagesRef.current = images
+  }, [images])
+
+  useEffect(() => {
+    downloadUrlRef.current = downloadUrl
+  }, [downloadUrl])
+
+  // Revoke all object URLs strictly on component unmount (never during active list state updates)
   useEffect(() => {
     return () => {
-      images.forEach((img) => URL.revokeObjectURL(img.previewUrl))
-      if (downloadUrl) URL.revokeObjectURL(downloadUrl)
+      isMountedRef.current = false
+      imagesRef.current.forEach((img) => URL.revokeObjectURL(img.previewUrl))
+      if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current)
     }
-  }, [images, downloadUrl])
+  }, [])
 
   // Format bytes helper
   const formatBytes = (bytes: number): string => {
@@ -60,15 +72,19 @@ export const JpgToPdf: React.FC = () => {
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
   }
 
-  // Load image dimensions
-  const loadImageDimensions = (url: string): Promise<{ width: number; height: number }> => {
-    return new Promise((resolve) => {
+  // Load image dimensions cleanly; reject corrupt or spoofed images
+  const loadImageDimensions = (url: string, name: string): Promise<{ width: number; height: number }> => {
+    return new Promise((resolve, reject) => {
       const img = new Image()
       img.onload = () => {
-        resolve({ width: img.naturalWidth || 800, height: img.naturalHeight || 600 })
+        if (!img.naturalWidth || !img.naturalHeight) {
+          reject(new Error(`Invalid image dimensions in "${name}".`))
+          return
+        }
+        resolve({ width: img.naturalWidth, height: img.naturalHeight })
       }
       img.onerror = () => {
-        resolve({ width: 800, height: 600 })
+        reject(new Error(`Could not decode "${name}" as a valid image.`))
       }
       img.src = url
     })
@@ -76,40 +92,68 @@ export const JpgToPdf: React.FC = () => {
 
   // Handle files
   const handleFiles = async (files: FileList | File[]) => {
+    if (isConverting) return
     setErrorMessage(null)
     const validFiles: File[] = []
     const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp']
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i]
-      if (allowedTypes.includes(file.type.toLowerCase()) || /\.(jpe?g|png|webp)$/i.test(file.name)) {
+      const mimeOk = allowedTypes.includes(file.type.toLowerCase())
+      const extOk = file.type === '' && /\.(jpe?g|png|webp)$/i.test(file.name)
+      if ((mimeOk || extOk) && file.size > 0 && file.size <= 50 * 1024 * 1024) {
         validFiles.push(file)
       }
     }
 
     if (validFiles.length === 0) {
-      setErrorMessage('Please upload valid JPG, JPEG, or PNG images.')
+      setErrorMessage('Please upload valid JPG, JPEG, PNG, or WebP images (up to 50 MB each).')
       return
     }
 
     const newItems: UploadedImage[] = []
-    for (const file of validFiles) {
+    let skippedCorruptCount = 0
+    for (const file of validFiles.slice(0, 100)) {
       const previewUrl = URL.createObjectURL(file)
-      const dims = await loadImageDimensions(previewUrl)
-      newItems.push({
-        id: `${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
-        file,
-        name: file.name,
-        size: file.size,
-        previewUrl,
-        width: dims.width,
-        height: dims.height,
-      })
+      try {
+        const dims = await loadImageDimensions(previewUrl, file.name)
+        if (!isMountedRef.current) {
+          URL.revokeObjectURL(previewUrl)
+          newItems.forEach((item) => URL.revokeObjectURL(item.previewUrl))
+          return
+        }
+        newItems.push({
+          id: `${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
+          file,
+          name: file.name,
+          size: file.size,
+          previewUrl,
+          width: dims.width,
+          height: dims.height,
+        })
+      } catch {
+        URL.revokeObjectURL(previewUrl)
+        skippedCorruptCount += 1
+      }
+    }
+
+    if (!isMountedRef.current) {
+      newItems.forEach((item) => URL.revokeObjectURL(item.previewUrl))
+      return
+    }
+
+    if (newItems.length === 0) {
+      setErrorMessage('Selected files could not be decoded as valid JPG, PNG, or WebP images.')
+      return
+    }
+    if (skippedCorruptCount > 0) {
+      setErrorMessage(`Skipped ${skippedCorruptCount} unreadable or corrupted image file(s).`)
     }
 
     setImages((prev) => [...prev, ...newItems])
-    if (downloadUrl) {
-      URL.revokeObjectURL(downloadUrl)
+    if (downloadUrlRef.current) {
+      URL.revokeObjectURL(downloadUrlRef.current)
+      downloadUrlRef.current = null
       setDownloadUrl(null)
     }
   }
@@ -169,23 +213,27 @@ export const JpgToPdf: React.FC = () => {
 
   // Remove single image
   const removeImage = (id: string) => {
+    if (isConverting) return
     setImages((prev) => {
       const target = prev.find((img) => img.id === id)
       if (target) URL.revokeObjectURL(target.previewUrl)
       return prev.filter((img) => img.id !== id)
     })
-    if (downloadUrl) {
-      URL.revokeObjectURL(downloadUrl)
+    if (downloadUrlRef.current) {
+      URL.revokeObjectURL(downloadUrlRef.current)
+      downloadUrlRef.current = null
       setDownloadUrl(null)
     }
   }
 
   // Clear all images
   const clearAll = () => {
+    if (isConverting) return
     images.forEach((img) => URL.revokeObjectURL(img.previewUrl))
     setImages([])
-    if (downloadUrl) {
-      URL.revokeObjectURL(downloadUrl)
+    if (downloadUrlRef.current) {
+      URL.revokeObjectURL(downloadUrlRef.current)
+      downloadUrlRef.current = null
       setDownloadUrl(null)
     }
     setErrorMessage(null)
@@ -199,21 +247,35 @@ export const JpgToPdf: React.FC = () => {
       image.crossOrigin = 'anonymous'
       image.onload = () => {
         const canvas = document.createElement('canvas')
-        canvas.width = image.naturalWidth || imgItem.width
-        canvas.height = image.naturalHeight || imgItem.height
-        const ctx = canvas.getContext('2d')
-        if (!ctx) {
-          reject(new Error('Canvas context unavailable'))
-          return
-        }
-        ctx.drawImage(image, 0, 0)
-        canvas.toBlob((blob) => {
-          if (!blob) {
-            reject(new Error('Canvas toBlob failed'))
+        try {
+          const rawW = image.naturalWidth || imgItem.width
+          const rawH = image.naturalHeight || imgItem.height
+          const maxPixels = 16_000_000
+          const scaleFactor = rawW * rawH > maxPixels ? Math.sqrt(maxPixels / (rawW * rawH)) : 1
+          canvas.width = Math.max(1, Math.floor(rawW * scaleFactor))
+          canvas.height = Math.max(1, Math.floor(rawH * scaleFactor))
+          const ctx = canvas.getContext('2d')
+          if (!ctx) {
+            canvas.width = 0
+            canvas.height = 0
+            reject(new Error('Canvas context unavailable'))
             return
           }
-          blob.arrayBuffer().then((ab) => resolve(new Uint8Array(ab))).catch(reject)
-        }, 'image/png')
+          ctx.drawImage(image, 0, 0, canvas.width, canvas.height)
+          canvas.toBlob((blob) => {
+            canvas.width = 0
+            canvas.height = 0
+            if (!blob) {
+              reject(new Error('Canvas toBlob failed'))
+              return
+            }
+            blob.arrayBuffer().then((ab) => resolve(new Uint8Array(ab))).catch(reject)
+          }, 'image/png')
+        } catch (err) {
+          canvas.width = 0
+          canvas.height = 0
+          reject(err)
+        }
       }
       image.onerror = () => reject(new Error(`Failed to load ${imgItem.name}`))
       image.src = imgItem.previewUrl
@@ -222,15 +284,17 @@ export const JpgToPdf: React.FC = () => {
 
   // Convert to PDF
   const handleConvertToPdf = useCallback(async () => {
-    if (images.length === 0) return
+    if (images.length === 0 || isConverting) return
+    const snapshot = [...images]
 
     setIsConverting(true)
     setConversionProgress(0)
     setStatusMessage('Initializing PDF document...')
     setErrorMessage(null)
 
-    if (downloadUrl) {
-      URL.revokeObjectURL(downloadUrl)
+    if (downloadUrlRef.current) {
+      URL.revokeObjectURL(downloadUrlRef.current)
+      downloadUrlRef.current = null
       setDownloadUrl(null)
     }
 
@@ -244,16 +308,18 @@ export const JpgToPdf: React.FC = () => {
       else if (margin === 'medium') marginPt = 36
       else if (margin === 'large') marginPt = 54
 
-      const totalImages = images.length
+      const totalImages = snapshot.length
 
       for (let i = 0; i < totalImages; i++) {
-        const item = images[i]
+        if (!isMountedRef.current) return
+        const item = snapshot[i]
         const percent = Math.round(((i + 0.2) / totalImages) * 100)
         setConversionProgress(percent)
         setStatusMessage(`Processing image ${i + 1} of ${totalImages}: ${item.name}...`)
 
         // Read bytes
         const fileBuffer = await item.file.arrayBuffer()
+        if (!isMountedRef.current) return
         const fileBytes = new Uint8Array(fileBuffer)
 
         // Embed image
@@ -348,26 +414,31 @@ export const JpgToPdf: React.FC = () => {
       setConversionProgress(95)
 
       const pdfBytes = await pdfDoc.save()
+      if (!isMountedRef.current) return
       // Fix Uint8Array to ArrayBuffer for Blob compatibility
       const blob = new Blob([pdfBytes as unknown as BlobPart], { type: 'application/pdf' })
       const url = URL.createObjectURL(blob)
 
-      const outputName = images.length === 1
-        ? `${images[0].name.replace(/\.[^/.]+$/, '')}.pdf`
-        : `QUBNEXA-${images.length}-images.pdf`
+      const outputName = snapshot.length === 1
+        ? `${snapshot[0].name.replace(/\.[^/.]+$/, '')}.pdf`
+        : `QUBNEXA-${snapshot.length}-images.pdf`
 
+      downloadUrlRef.current = url
       setDownloadUrl(url)
       setDownloadFileName(outputName)
       setPdfSizeBytes(blob.size)
       setConversionProgress(100)
       setStatusMessage('PDF generated successfully!')
     } catch (err: unknown) {
+      if (!isMountedRef.current) return
       console.error('PDF conversion error:', err)
       setErrorMessage(err instanceof Error ? err.message : 'Failed to generate PDF. Please try again.')
     } finally {
-      setIsConverting(false)
+      if (isMountedRef.current) {
+        setIsConverting(false)
+      }
     }
-  }, [images, pageSize, orientation, margin, downloadUrl])
+  }, [images, isConverting, pageSize, orientation, margin])
 
   return (
     <div className="space-y-8 max-w-5xl mx-auto">
@@ -441,7 +512,8 @@ export const JpgToPdf: React.FC = () => {
               <button
                 type="button"
                 onClick={clearAll}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:text-rose-800 dark:hover:text-rose-300 transition-colors"
+                disabled={isConverting}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:text-rose-800 dark:hover:text-rose-300 disabled:opacity-40 transition-colors"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 <span>Remove All ({images.length})</span>

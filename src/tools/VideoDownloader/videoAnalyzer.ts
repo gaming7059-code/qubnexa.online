@@ -10,7 +10,7 @@ import {
   parseContentDispositionFilename,
   sanitizeDownloadFilename,
   validateAndNormalizeUrl,
-} from './videoUtils'
+} from './videoUtils.ts'
 
 const PROBE_TIMEOUT_MS = 12000
 const VIDEO_META_TIMEOUT_MS = 8000
@@ -23,12 +23,38 @@ interface VideoElementMeta {
   thumbnailUrl?: string
 }
 
+export class UnsafeRedirectError extends Error {
+  readonly code = 'UNSAFE_REDIRECT' as const
+
+  constructor(message = 'Redirected to an unsafe or internal URL.') {
+    super(message)
+    this.name = 'UnsafeRedirectError'
+  }
+}
+
 function parseContentRangeTotal(contentRange: string | null): number | null {
   if (!contentRange) return null
   const match = contentRange.match(/\/\s*(\d+)\s*$/)
   if (!match || !match[1]) return null
   const n = Number(match[1])
   return Number.isFinite(n) && n >= 0 ? n : null
+}
+
+function assertSafeResolvedResponseUrl(response: Response, origin?: string): void {
+  if (!response.url) return
+  const resolved = validateAndNormalizeUrl(response.url, origin)
+  if (!resolved.valid) {
+    throw new UnsafeRedirectError(resolved.error || 'Redirected to an unsafe or internal URL.')
+  }
+}
+
+async function assertSafeMediaResponse(response: Response, origin?: string): Promise<void> {
+  try {
+    assertSafeResolvedResponseUrl(response, origin)
+  } catch (err) {
+    await response.body?.cancel().catch(() => undefined)
+    throw err
+  }
 }
 
 function isSupportedVideoContentType(mimeType: string, isDirectMediaExt: boolean): boolean {
@@ -48,17 +74,27 @@ function isSupportedVideoContentType(mimeType: string, isDirectMediaExt: boolean
  */
 async function probeVideoElementMetadata(
   url: string,
-  withCrossOrigin: boolean
+  withCrossOrigin: boolean,
+  signal?: AbortSignal
 ): Promise<VideoElementMeta> {
-  if (typeof document === 'undefined') {
+  if (typeof document === 'undefined' || signal?.aborted) {
     return { loaded: false, durationSeconds: null, width: null, height: null }
   }
 
   return new Promise((resolve) => {
     const video = document.createElement('video')
     let settled = false
+    let captureTimer: ReturnType<typeof globalThis.setTimeout> | null = null
 
     const cleanup = () => {
+      if (captureTimer !== null) {
+        globalThis.clearTimeout(captureTimer)
+        captureTimer = null
+      }
+      video.onloadedmetadata = null
+      video.onseeked = null
+      video.onerror = null
+      signal?.removeEventListener('abort', onAbort)
       video.removeAttribute('src')
       try {
         video.load()
@@ -75,7 +111,13 @@ async function probeVideoElementMetadata(
       resolve(result)
     }
 
-    const timer = window.setTimeout(() => {
+    const onAbort = () => {
+      finish({ loaded: false, durationSeconds: null, width: null, height: null })
+    }
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    const timer = globalThis.setTimeout(() => {
       finish({ loaded: false, durationSeconds: null, width: null, height: null })
     }, VIDEO_META_TIMEOUT_MS)
 
@@ -99,15 +141,18 @@ async function probeVideoElementMetadata(
 
       // Seek briefly near frame 0.1s (or half duration if very short) to capture a thumbnail frame
       const seekTarget = durationSeconds ? Math.min(0.5, durationSeconds / 3) : 0.1
-      const captureTimer = window.setTimeout(() => {
+      captureTimer = globalThis.setTimeout(() => {
         finish({ loaded: true, durationSeconds, width, height })
       }, 1500)
 
       video.onseeked = () => {
-        window.clearTimeout(captureTimer)
+        if (captureTimer !== null) {
+          globalThis.clearTimeout(captureTimer)
+          captureTimer = null
+        }
         let thumbnailUrl: string | undefined
+        const canvas = document.createElement('canvas')
         try {
-          const canvas = document.createElement('canvas')
           const scale = Math.min(1, 640 / width)
           canvas.width = Math.max(1, Math.round(width * scale))
           canvas.height = Math.max(1, Math.round(height * scale))
@@ -118,6 +163,9 @@ async function probeVideoElementMetadata(
           }
         } catch {
           thumbnailUrl = undefined
+        } finally {
+          canvas.width = 0
+          canvas.height = 0
         }
         finish({ loaded: true, durationSeconds, width, height, thumbnailUrl })
       }
@@ -125,7 +173,10 @@ async function probeVideoElementMetadata(
       try {
         video.currentTime = seekTarget
       } catch {
-        window.clearTimeout(captureTimer)
+        if (captureTimer !== null) {
+          globalThis.clearTimeout(captureTimer)
+          captureTimer = null
+        }
         finish({ loaded: true, durationSeconds, width, height })
       }
     }
@@ -138,7 +189,7 @@ async function probeVideoElementMetadata(
   })
 }
 
-async function fetchMediaHeaders(rawUrl: string): Promise<Response> {
+async function fetchMediaHeaders(rawUrl: string, externalSignal?: AbortSignal): Promise<Response> {
   const origin = typeof window !== 'undefined' ? window.location.origin : undefined
   const check = validateAndNormalizeUrl(rawUrl, origin)
   if (!check.valid || !check.url) {
@@ -146,8 +197,14 @@ async function fetchMediaHeaders(rawUrl: string): Promise<Response> {
   }
   const safeHref = check.url.href
 
+  if (externalSignal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+
   const controller = new AbortController()
-  const timeout = window.setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
+  const onExternalAbort = () => controller.abort()
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
+  const timeout = globalThis.setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
 
   try {
     let response = await fetch(safeHref, {
@@ -157,6 +214,7 @@ async function fetchMediaHeaders(rawUrl: string): Promise<Response> {
       cache: 'no-store',
       signal: controller.signal,
     })
+    await assertSafeMediaResponse(response, origin)
 
     // Some CDNs reject HEAD (405/501) or strip Content-Type on HEAD; verify with 1-byte Range GET
     if (
@@ -172,6 +230,7 @@ async function fetchMediaHeaders(rawUrl: string): Promise<Response> {
         cache: 'no-store',
         signal: controller.signal,
       })
+      await assertSafeMediaResponse(response, origin)
       try {
         await response.body?.cancel()
       } catch {
@@ -181,14 +240,15 @@ async function fetchMediaHeaders(rawUrl: string): Promise<Response> {
 
     return response
   } finally {
-    window.clearTimeout(timeout)
+    globalThis.clearTimeout(timeout)
+    externalSignal?.removeEventListener('abort', onExternalAbort)
   }
 }
 
 /**
  * Analyzes a submitted video URL honestly without paid APIs or unsafe proxy bypassing.
  */
-export async function analyzeVideoUrl(rawUrl: string): Promise<VideoAnalysisResult> {
+export async function analyzeVideoUrl(rawUrl: string, signal?: AbortSignal): Promise<VideoAnalysisResult> {
   const origin = typeof window !== 'undefined' ? window.location.origin : undefined
   const validation = validateAndNormalizeUrl(rawUrl, origin)
 
@@ -272,7 +332,10 @@ export async function analyzeVideoUrl(rawUrl: string): Promise<VideoAnalysisResu
 
   // Direct MP4 / WebM or General Public Media Probe
   try {
-    const res = await fetchMediaHeaders(normalizedUrl)
+    const res = await fetchMediaHeaders(normalizedUrl, signal)
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
 
     if (res.status === 401 || res.status === 403) {
       return {
@@ -379,7 +442,10 @@ export async function analyzeVideoUrl(rawUrl: string): Promise<VideoAnalysisResu
     const fileSizeBytes = parsedLength ?? parseContentRangeTotal(res.headers.get('content-range'))
 
     // Inspect video duration, resolution, and frame thumbnail via browser video metadata
-    const videoMeta = await probeVideoElementMetadata(normalizedUrl, true)
+    const videoMeta = await probeVideoElementMetadata(normalizedUrl, true, signal)
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
     const resolution = getResolutionLabel(videoMeta.width, videoMeta.height)
     const formatLabel: 'MP4' | 'WebM' = isWebm ? 'WebM' : 'MP4'
     const isLargeFile = Boolean(fileSizeBytes && fileSizeBytes > LARGE_FILE_WARNING_BYTES)
@@ -423,11 +489,43 @@ export async function analyzeVideoUrl(rawUrl: string): Promise<VideoAnalysisResu
       officialLinks: [],
     }
   } catch (err: unknown) {
+    if (signal?.aborted) {
+      throw err instanceof DOMException && err.name === 'AbortError'
+        ? err
+        : new DOMException('Aborted', 'AbortError')
+    }
+    if (err instanceof UnsafeRedirectError) {
+      const urlName = extractFilenameFromUrl(parsedUrl)
+      return {
+        normalizedUrl,
+        platformId: detected.platformId,
+        platformName: detected.platformName,
+        capability: 'invalid',
+        statusLabel: 'Blocked Redirect Destination',
+        statusSummary: err.message,
+        explanation:
+          'This URL redirected to a private, loopback, or unsafe destination that is blocked for security.',
+        title: urlName.title,
+        filename: urlName.filename,
+        durationSeconds: null,
+        width: null,
+        height: null,
+        mimeType: null,
+        fileSizeBytes: null,
+        isLargeFile: false,
+        hasContentDispositionName: false,
+        qualityOptions: [],
+        officialLinks: [],
+      }
+    }
     const isTimeout = err instanceof DOMException && err.name === 'AbortError'
 
     if (!isTimeout) {
       // Distinguish CORS-blocked live media from truly unreachable hosts via <video preload="metadata">
-      const fallbackMeta = await probeVideoElementMetadata(normalizedUrl, false)
+      const fallbackMeta = await probeVideoElementMetadata(normalizedUrl, false, signal)
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError')
+      }
       if (fallbackMeta.loaded) {
         const isWebm = detected.platformId === 'direct-webm'
         const formatLabel: 'MP4' | 'WebM' = isWebm ? 'WebM' : 'MP4'
@@ -534,6 +632,7 @@ export async function downloadDirectVideo(
     cache: 'no-store',
     signal,
   })
+  await assertSafeMediaResponse(response, origin)
 
   if (response.status === 401 || response.status === 403) {
     throw new Error(`Private or restricted resource (HTTP ${response.status}).`)
@@ -604,6 +703,15 @@ export async function downloadDirectVideo(
     blob = new Blob(chunks as BlobPart[], { type: finalMime })
   } else {
     blob = await response.blob()
+    if (blob.size > MAX_IN_MEMORY_BLOB_BYTES) {
+      throw new Error(
+        'Downloaded media exceeds 512 MB browser RAM safety ceiling. Open the direct URL in a new tab to save huge files natively.'
+      )
+    }
+  }
+
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
   }
 
   const objectUrl = URL.createObjectURL(blob)
@@ -616,7 +724,7 @@ export async function downloadDirectVideo(
     anchor.click()
     document.body.removeChild(anchor)
   } finally {
-    window.setTimeout(() => {
+    globalThis.setTimeout(() => {
       URL.revokeObjectURL(objectUrl)
     }, 1500)
   }
@@ -626,6 +734,6 @@ export async function downloadDirectVideo(
     loadedBytes: blob.size,
     totalBytes: blob.size,
     percent: 100,
-    message: `Saved as ${resolvedFilename}`,
+    message: `Download triggered: ${resolvedFilename}`,
   })
 }

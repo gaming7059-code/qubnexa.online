@@ -12,6 +12,47 @@ export interface PagesEnv {
   ASSETS: AssetsBinding;
 }
 
+const REPORT_ONLY_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval' blob: https://pagead2.googlesyndication.com https://*.googlesyndication.com https://www.googletagmanager.com https://cdn.jsdelivr.net https://challenges.cloudflare.com https://*.doubleclick.net https://www.google.com https://*.adtrafficquality.google",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' blob: data: https://i.ytimg.com https://*.googlesyndication.com https://*.doubleclick.net https://www.google.com https://www.googletagmanager.com https://*.google-analytics.com https://*.adtrafficquality.google",
+  "media-src 'self' blob: data: https: http:",
+  "connect-src 'self' blob: data: https: http://127.0.0.1:8000",
+  "worker-src 'self' blob:",
+  "frame-src 'self' https://*.googlesyndication.com https://*.doubleclick.net https://www.google.com https://challenges.cloudflare.com https://*.adtrafficquality.google",
+  "frame-ancestors 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+
+const SHARED_SECURITY_HEADERS: ReadonlyArray<[string, string]> = [
+  ['X-Frame-Options', 'SAMEORIGIN'],
+  ['X-Content-Type-Options', 'nosniff'],
+  ['Referrer-Policy', 'strict-origin-when-cross-origin'],
+  ['Permissions-Policy', 'camera=(), microphone=(self), geolocation=()'],
+  ['Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload'],
+  ['Content-Security-Policy-Report-Only', REPORT_ONLY_CSP],
+];
+
+function applySecurityHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [name, value] of SHARED_SECURITY_HEADERS) {
+    headers.set(name, value);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function createRedirect(location: string): Response {
+  return applySecurityHeaders(Response.redirect(location, 301));
+}
+
 const LEGACY_REDIRECTS: Record<string, string> = {
   '/tools/date-calculator': '/tools/date-time-calculator',
   '/tools/profit-and-loss-calculator': '/tools/profit-loss-calculator',
@@ -42,11 +83,13 @@ async function serve404(
   headers.delete('location');
   headers.set('X-Robots-Tag', 'noindex, nofollow');
   headers.set('Cache-Control', 'no-store');
-  return new Response(request.method === 'HEAD' ? null : notFoundRes.body, {
-    status: 404,
-    statusText: 'Not Found',
-    headers,
-  });
+  return applySecurityHeaders(
+    new Response(request.method === 'HEAD' ? null : notFoundRes.body, {
+      status: 404,
+      statusText: 'Not Found',
+      headers,
+    })
+  );
 }
 
 /** Resolves Pages requests with consistent canonical non-trailing-slash routing and true 404s. */
@@ -65,7 +108,7 @@ export async function resolvePagesRequest(
     if (apiRes.status === 404) {
       return serve404(request, origin, fetchAsset);
     }
-    return apiRes;
+    return applySecurityHeaders(apiRes);
   }
 
   if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -77,7 +120,7 @@ export async function resolvePagesRequest(
 
   const legacyTarget = LEGACY_REDIRECTS[normalizedWithoutSlash];
   if (legacyTarget) {
-    return Response.redirect(`${origin}${legacyTarget}${search}`, 301);
+    return createRedirect(`${origin}${legacyTarget}${search}`);
   }
 
   if (normalizedWithoutSlash === '/404' || pathname === '/404.html') {
@@ -89,18 +132,23 @@ export async function resolvePagesRequest(
     if (staticRes.status === 404) {
       return pathname.endsWith('.html')
         ? serve404(request, origin, fetchAsset)
-        : new Response('Not Found', {
-            status: 404,
-            headers: { 'X-Robots-Tag': 'noindex, nofollow' },
-          });
+        : applySecurityHeaders(
+            new Response('Not Found', {
+              status: 404,
+              headers: {
+                'X-Robots-Tag': 'noindex, nofollow',
+                'Cache-Control': 'no-store',
+              },
+            })
+          );
     }
-    return staticRes;
+    return applySecurityHeaders(staticRes);
   }
 
   // Non-root trailing-slash requests (e.g. /tools/ or /tools/fancy-font-generator/)
   if (pathname.length > 1 && pathname.endsWith('/')) {
     if (normalizedWithoutSlash === '/') {
-      return Response.redirect(`${origin}/${search}`, 301);
+      return createRedirect(`${origin}/${search}`);
     }
 
     // Verify destination actually exists without client conditional headers (If-None-Match/If-Modified-Since)
@@ -112,7 +160,7 @@ export async function resolvePagesRequest(
         new Request(probeUrl, { method: 'HEAD', redirect: 'manual' })
       );
       if (probeRes.status === 200 || probeRes.status === 304) {
-        return Response.redirect(cleanTargetUrl.toString(), 301);
+        return createRedirect(cleanTargetUrl.toString());
       }
     }
 
@@ -135,12 +183,12 @@ export async function resolvePagesRequest(
           })
         );
         if (indexRes.status === 200 || indexRes.status === 304) {
-          return indexRes;
+          return applySecurityHeaders(indexRes);
         }
         if (indexRes.status === 404) {
           return serve404(request, origin, fetchAsset);
         }
-        return indexRes;
+        return applySecurityHeaders(indexRes);
       }
     }
   }
@@ -149,7 +197,7 @@ export async function resolvePagesRequest(
     return serve404(request, origin, fetchAsset);
   }
 
-  return assetRes;
+  return applySecurityHeaders(assetRes);
 }
 
 export async function onRequest(context: {

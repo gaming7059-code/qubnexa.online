@@ -120,21 +120,22 @@ export class TTSManager {
   async downloadAudio(
     text: string,
     options: TTSPlaybackOptions,
-    onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void
+    onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void,
+    signal?: AbortSignal
   ): Promise<GeneratedAudioOutput> {
     const provider = this.getActiveProvider()
     if (provider.downloadAudio) {
-      return await provider.downloadAudio(text, options, onProgress)
+      return await provider.downloadAudio(text, options, onProgress, signal)
     }
 
     // Default to local companion if active, or local neural provider for file download
     if (this.companionProvider.getStatus().isAvailable) {
-      return await this.companionProvider.downloadAudio(text, options, onProgress)
+      return await this.companionProvider.downloadAudio(text, options, onProgress, signal)
     }
 
     const localNeural = this.providers.get('local-neural')!
     if (localNeural.downloadAudio) {
-      return await localNeural.downloadAudio(text, options, onProgress)
+      return await localNeural.downloadAudio(text, options, onProgress, signal)
     }
 
     throw new Error('Audio download is not supported by the current engine.')

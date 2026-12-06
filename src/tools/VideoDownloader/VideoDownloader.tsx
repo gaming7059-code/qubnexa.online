@@ -71,6 +71,8 @@ export const VideoDownloader: React.FC = () => {
   })
 
   const abortControllerRef = useRef<AbortController | null>(null)
+  const analysisRequestIdRef = useRef(0)
+  const downloadSessionIdRef = useRef(0)
 
   useEffect(() => {
     return () => {
@@ -97,17 +99,26 @@ export const VideoDownloader: React.FC = () => {
     const targetUrl = overrideUrl !== undefined ? overrideUrl : urlInput
     setClipboardError(null)
     abortControllerRef.current?.abort()
+    const requestId = ++analysisRequestIdRef.current
+    downloadSessionIdRef.current += 1
+    const controller = new AbortController()
+    abortControllerRef.current = controller
     resetProgress()
     setThumbFailed(false)
     setIsAnalyzing(true)
 
     try {
-      const result = await analyzeVideoUrl(targetUrl)
+      const result = await analyzeVideoUrl(targetUrl, controller.signal)
+      if (requestId !== analysisRequestIdRef.current || controller.signal.aborted) return
       setAnalysis(result)
       setCustomFilename(result.filename)
       setSelectedQualityId(result.qualityOptions[0]?.id || 'direct-source')
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
     } finally {
-      setIsAnalyzing(false)
+      if (requestId === analysisRequestIdRef.current) {
+        setIsAnalyzing(false)
+      }
     }
   }
 
@@ -135,7 +146,11 @@ export const VideoDownloader: React.FC = () => {
   }
 
   const handleClear = () => {
+    analysisRequestIdRef.current += 1
+    downloadSessionIdRef.current += 1
     abortControllerRef.current?.abort()
+    abortControllerRef.current = null
+    setIsAnalyzing(false)
     setUrlInput('')
     setAnalysis(null)
     setCustomFilename('')
@@ -148,6 +163,7 @@ export const VideoDownloader: React.FC = () => {
     if (!analysis || analysis.capability !== 'supported-direct') return
 
     abortControllerRef.current?.abort()
+    const downloadSessionId = ++downloadSessionIdRef.current
     const controller = new AbortController()
     abortControllerRef.current = controller
 
@@ -159,10 +175,15 @@ export const VideoDownloader: React.FC = () => {
         analysis.normalizedUrl,
         finalName,
         analysis.mimeType,
-        (progress) => setDownloadState(progress),
+        (progress) => {
+          if (downloadSessionId === downloadSessionIdRef.current) {
+            setDownloadState(progress)
+          }
+        },
         controller.signal
       )
     } catch (err: unknown) {
+      if (downloadSessionId !== downloadSessionIdRef.current) return
       if (err instanceof DOMException && err.name === 'AbortError') {
         setDownloadState({
           status: 'cancelled',

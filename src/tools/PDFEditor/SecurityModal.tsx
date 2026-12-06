@@ -126,8 +126,9 @@ export const SecurityModal: React.FC<SecurityModalProps> = ({
   const userStrength = calculatePasswordStrength(userPassword)
 
   const handleApply = () => {
-    if (activeTab === 'security' && enabled && !removeExistingEncryption) {
+    if (enabled && !removeExistingEncryption) {
       if (!userPassword.trim() && !ownerPassword.trim()) {
+        setActiveTab('security')
         setValidationError('Please specify either an Open Password or a Master / Permissions Password.')
         return
       }

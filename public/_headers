@@ -4,9 +4,13 @@
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(self), geolocation=()
   Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
+  Content-Security-Policy-Report-Only: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob: https://pagead2.googlesyndication.com https://*.googlesyndication.com https://www.googletagmanager.com https://cdn.jsdelivr.net https://challenges.cloudflare.com https://*.doubleclick.net https://www.google.com https://*.adtrafficquality.google; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' blob: data: https://i.ytimg.com https://*.googlesyndication.com https://*.doubleclick.net https://www.google.com https://www.googletagmanager.com https://*.google-analytics.com https://*.adtrafficquality.google; media-src 'self' blob: data: https: http:; connect-src 'self' blob: data: https: http://127.0.0.1:8000; worker-src 'self' blob:; frame-src 'self' https://*.googlesyndication.com https://*.doubleclick.net https://www.google.com https://challenges.cloudflare.com https://*.adtrafficquality.google; frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'
 
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
+
+/pdfjs/*
+  Cache-Control: public, max-age=86400, must-revalidate
 
 /branding/*
   Cache-Control: public, max-age=604800, stale-while-revalidate=86400

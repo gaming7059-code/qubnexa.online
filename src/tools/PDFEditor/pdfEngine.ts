@@ -1,8 +1,8 @@
 import * as pdfjsLib from 'pdfjs-dist'
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { PDFDocument, degrees, StandardFonts, rgb, PDFFont } from 'pdf-lib'
 import { encryptPDF } from '@pdfsmaller/pdf-encrypt'
 import { decryptPDF } from '@pdfsmaller/pdf-decrypt'
+import { ensurePdfJsWorker, getPdfJsAssetOptions, getPdfJsAssetUrl } from '../../utils/pdfJsConfig'
 import type {
   Annotation,
   DetectedTextItem,
@@ -27,6 +27,7 @@ import {
 import { extractPdfFormFields, applyFormValuesToPdfLibDoc } from './pdfFormsEngine'
 import {
   MAX_PDF_PAGE_COUNT,
+  destroyPdfDocSafely,
   inspectPdfEncryption,
   validatePdfFile,
 } from './pdfSecurityAndValidation'
@@ -53,17 +54,18 @@ export class PasswordRequiredError extends Error {
 
 // Initialize PDF.js worker and assets locally for robust Vite + Cloudflare Pages support
 export function getLocalAssetUrl(relativePath: string): string {
-  if (typeof window !== 'undefined' && window.location) {
-    const base = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.BASE_URL) || '/'
-    const cleanBase = base.endsWith('/') ? base : `${base}/`
-    const cleanPath = relativePath.startsWith('/') ? relativePath.slice(1) : relativePath
-    return new URL(`${cleanBase}${cleanPath}`, window.location.origin).href
-  }
-  return relativePath
+  return getPdfJsAssetUrl(relativePath)
 }
 
-if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
+ensurePdfJsWorker()
+
+const MAX_RENDER_CANVAS_PIXELS = 16_000_000
+
+function getClampedDpr(targetWidth: number, targetHeight: number): number {
+  const baseDpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1
+  const area = Math.max(1, targetWidth * targetHeight)
+  const maxDprByArea = Math.sqrt(MAX_RENDER_CANVAS_PIXELS / area)
+  return Math.max(0.5, Math.min(baseDpr, maxDprByArea))
 }
 
 export interface LoadedPdfResult {
@@ -93,30 +95,27 @@ export async function loadPdfData(file: File, password?: string): Promise<Loaded
   const encInfo = await inspectPdfEncryption(new Uint8Array(arrayBuffer))
   let decryptedCleanly = !encInfo.encrypted
 
-  // If password was provided on an encrypted file, attempt client-side decryption
-  if (password) {
+  // If document is encrypted (with user password or empty owner restriction), attempt client-side decryption
+  if (encInfo.encrypted || password) {
     try {
-      const decrypted = await decryptPDF(new Uint8Array(arrayBuffer), password)
+      const decrypted = await decryptPDF(new Uint8Array(arrayBuffer), password || '')
       const copy = new Uint8Array(decrypted.byteLength)
       copy.set(decrypted)
       arrayBuffer = copy.buffer as ArrayBuffer
       decryptedCleanly = true
     } catch (decryptErr) {
-      console.warn('Direct PDF decryption attempt failed; falling back to PDF.js with password:', decryptErr)
+      if (password) {
+        console.warn('Direct PDF decryption attempt failed; falling back to PDF.js with password:', decryptErr)
+      }
     }
   }
 
   // Clone buffer so PDF.js Web Worker does not transfer or detach the primary ArrayBuffer
   const bufferForWorker = arrayBuffer.slice(0)
 
-  const cMapUrl = getLocalAssetUrl('pdfjs/cmaps/')
-  const standardFontDataUrl = getLocalAssetUrl('pdfjs/standard_fonts/')
-
   const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(bufferForWorker),
-    cMapUrl,
-    cMapPacked: true,
-    standardFontDataUrl,
+    ...getPdfJsAssetOptions(),
     password: password || undefined,
   })
 
@@ -124,6 +123,7 @@ export async function loadPdfData(file: File, password?: string): Promise<Loaded
   try {
     pdfDoc = await loadingTask.promise
   } catch (err: unknown) {
+    void loadingTask.destroy().catch(() => undefined)
     const errObj = err as { name?: string; message?: string; code?: number }
     const errName = (errObj?.name || '').toLowerCase()
     const errMsg = (errObj?.message || '').toLowerCase()
@@ -141,74 +141,87 @@ export async function loadPdfData(file: File, password?: string): Promise<Loaded
     throw err
   }
 
-  if (pdfDoc.numPages > MAX_PDF_PAGE_COUNT) {
-    const closable = pdfDoc as unknown as { destroy?: () => Promise<void>; cleanup?: () => Promise<void> }
-    await closable.destroy?.().catch(() => undefined)
-    throw new Error(
-      `Document has ${pdfDoc.numPages} pages, which exceeds the ${MAX_PDF_PAGE_COUNT}-page browser safety limit.`
-    )
-  }
-
-  const pages: PDFPageItem[] = []
-  for (let i = 1; i <= pdfDoc.numPages; i++) {
-    const page = await pdfDoc.getPage(i)
-    // Extract canonical unrotated MediaBox dimensions
-    const unrotatedViewport = page.getViewport({ scale: 1.0, rotation: 0 })
-    pages.push({
-      id: `page-${i - 1}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      originalIndex: i - 1,
-      rotation: page.rotate || 0,
-      width: unrotatedViewport.width,
-      height: unrotatedViewport.height,
-      sourceDocId: 'primary',
-    })
-  }
-
-  let metadata: PdfMetadata = {
-    title: '',
-    author: '',
-    subject: '',
-    keywords: '',
-    creator: '',
-    producer: '',
-  }
   try {
-    const libDoc = await PDFDocument.load(arrayBuffer, { ignoreEncryption: true })
-    metadata = extractPdfMetadata(libDoc)
-  } catch {
-    // Metadata inspection is non-blocking
-  }
+    if (pdfDoc.numPages === 0) {
+      throw new Error('This PDF document contains 0 pages.')
+    }
 
-  const formsResult = await extractPdfFormFields(arrayBuffer, pdfDoc)
+    if (pdfDoc.numPages > MAX_PDF_PAGE_COUNT) {
+      throw new Error(
+        `Document has ${pdfDoc.numPages} pages, which exceeds the ${MAX_PDF_PAGE_COUNT}-page browser safety limit.`
+      )
+    }
 
-  const sourceDocs: Record<string, SourcePdfDocument> = {
-    primary: {
-      id: 'primary',
-      name: file.name,
+    const pages: PDFPageItem[] = []
+    for (let i = 1; i <= pdfDoc.numPages; i++) {
+      const page = await pdfDoc.getPage(i)
+      try {
+        // Extract canonical unrotated MediaBox dimensions
+        const unrotatedViewport = page.getViewport({ scale: 1.0, rotation: 0 })
+        pages.push({
+          id: `page-${i - 1}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          originalIndex: i - 1,
+          rotation: page.rotate || 0,
+          width: unrotatedViewport.width,
+          height: unrotatedViewport.height,
+          sourceDocId: 'primary',
+        })
+      } finally {
+        page.cleanup()
+      }
+    }
+
+    let metadata: PdfMetadata = {
+      title: '',
+      author: '',
+      subject: '',
+      keywords: '',
+      creator: '',
+      producer: '',
+    }
+    try {
+      const libDoc = await PDFDocument.load(arrayBuffer, { ignoreEncryption: true })
+      metadata = extractPdfMetadata(libDoc)
+    } catch {
+      // Metadata inspection is non-blocking
+    }
+
+    const formsResult = await extractPdfFormFields(arrayBuffer, pdfDoc)
+
+    const sourceDocs: Record<string, SourcePdfDocument> = {
+      primary: {
+        id: 'primary',
+        name: file.name,
+        pdfDoc,
+        arrayBuffer,
+      },
+    }
+
+    return {
       pdfDoc,
       arrayBuffer,
-    },
-  }
-
-  return {
-    pdfDoc,
-    arrayBuffer,
-    pages,
-    fileName: file.name,
-    fileSize: file.size,
-    sourceDocs,
-    metadata,
-    formFields: formsResult.fields,
-    initialFormValues: formsResult.initialValues,
-    documentInfo: {
-      pageCount: pdfDoc.numPages,
+      pages,
+      fileName: file.name,
       fileSize: file.size,
-      isEncryptedSource: encInfo.encrypted && !decryptedCleanly ? true : encInfo.encrypted,
-      encryptionAlgorithm: encInfo.algorithm,
-      hasAcroForm: formsResult.hasAcroForm,
-      hasXfaForm: formsResult.hasXfaForm,
-      formFieldCount: formsResult.fields.length,
-    },
+      sourceDocs,
+      metadata,
+      formFields: formsResult.fields,
+      initialFormValues: formsResult.initialValues,
+      documentInfo: {
+        pageCount: pdfDoc.numPages,
+        fileSize: file.size,
+        isEncryptedSource: encInfo.encrypted,
+        hasUnrecoverableEncryption: encInfo.encrypted && !decryptedCleanly,
+        encryptionAlgorithm: encInfo.algorithm,
+        hasAcroForm: formsResult.hasAcroForm,
+        hasXfaForm: formsResult.hasXfaForm,
+        formFieldCount: formsResult.fields.length,
+      },
+    }
+  } catch (postLoadErr) {
+    await destroyPdfDocSafely(pdfDoc)
+    void loadingTask.destroy().catch(() => undefined)
+    throw postLoadErr
   }
 }
 
@@ -244,9 +257,9 @@ export async function renderPdfPageToCanvas(
     const visibleWidth = (isSideways ? baseH : baseW) * scale
     const visibleHeight = (isSideways ? baseW : baseH) * scale
 
-    const dpr = window.devicePixelRatio || 1
-    canvas.width = Math.floor(visibleWidth * dpr)
-    canvas.height = Math.floor(visibleHeight * dpr)
+    const dpr = getClampedDpr(visibleWidth, visibleHeight)
+    canvas.width = Math.max(1, Math.floor(visibleWidth * dpr))
+    canvas.height = Math.max(1, Math.floor(visibleHeight * dpr))
     canvas.style.width = `${Math.floor(visibleWidth)}px`
     canvas.style.height = `${Math.floor(visibleHeight)}px`
 
@@ -265,89 +278,97 @@ export async function renderPdfPageToCanvas(
   }
 
   const page = await pdfDoc.getPage(originalPageIndex + 1)
-  const viewport = page.getViewport({ scale, rotation: effectiveRotation })
-  const dpr = window.devicePixelRatio || 1
+  try {
+    const viewport = page.getViewport({ scale, rotation: effectiveRotation })
+    const dpr = getClampedDpr(viewport.width, viewport.height)
 
-  if (!hasGeometryOverride) {
-    canvas.width = Math.floor(viewport.width * dpr)
-    canvas.height = Math.floor(viewport.height * dpr)
-    canvas.style.width = `${Math.floor(viewport.width)}px`
-    canvas.style.height = `${Math.floor(viewport.height)}px`
+    if (!hasGeometryOverride) {
+      canvas.width = Math.max(1, Math.floor(viewport.width * dpr))
+      canvas.height = Math.max(1, Math.floor(viewport.height * dpr))
+      canvas.style.width = `${Math.floor(viewport.width)}px`
+      canvas.style.height = `${Math.floor(viewport.height)}px`
 
-    const ctx = canvas.getContext('2d')
-    if (!ctx) throw new Error('Could not get 2D canvas context')
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('Could not get 2D canvas context')
 
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.clearRect(0, 0, viewport.width, viewport.height)
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      ctx.clearRect(0, 0, viewport.width, viewport.height)
 
-    const renderContext = {
-      canvasContext: ctx,
-      viewport,
+      const renderContext = {
+        canvasContext: ctx,
+        viewport,
+      }
+
+      // @ts-expect-error - PDF.js v6 types support
+      await page.render(renderContext).promise
+
+      return {
+        width: viewport.width,
+        height: viewport.height,
+      }
     }
 
-    // @ts-expect-error - PDF.js v6 types support
-    await page.render(renderContext).promise
+    // Render full page to temp canvas, then compose cropped/margined/resized view onto target canvas
+    const tempCanvas = document.createElement('canvas')
+    try {
+      tempCanvas.width = Math.max(1, Math.floor(viewport.width * dpr))
+      tempCanvas.height = Math.max(1, Math.floor(viewport.height * dpr))
+      const tempCtx = tempCanvas.getContext('2d')
+      if (!tempCtx) throw new Error('Could not get 2D canvas context')
+      tempCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
-    return {
-      width: viewport.width,
-      height: viewport.height,
+      // @ts-expect-error - PDF.js v6 types support
+      await page.render({ canvasContext: tempCtx, viewport }).promise
+
+      const crop = geometry?.crop
+      const cropLeft = crop ? Math.max(0, Math.min(0.45, crop.left)) : 0
+      const cropRight = crop ? Math.max(0, Math.min(0.45, crop.right)) : 0
+      const cropTop = crop ? Math.max(0, Math.min(0.45, crop.top)) : 0
+      const cropBottom = crop ? Math.max(0, Math.min(0.45, crop.bottom)) : 0
+
+      const srcX = tempCanvas.width * cropLeft
+      const srcY = tempCanvas.height * cropTop
+      const srcW = Math.max(10, tempCanvas.width * (1 - cropLeft - cropRight))
+      const srcH = Math.max(10, tempCanvas.height * (1 - cropTop - cropBottom))
+
+      const marginPx = (geometry?.marginPt || 0) * scale
+      const unscaledVisibleW = viewport.width * (1 - cropLeft - cropRight) + (geometry?.marginPt || 0) * 2
+      const unscaledVisibleH = viewport.height * (1 - cropTop - cropBottom) + (geometry?.marginPt || 0) * 2
+      const outW = geometry?.targetPageSize ? geometry.targetPageSize.width * scale : unscaledVisibleW
+      const outH = geometry?.targetPageSize ? geometry.targetPageSize.height * scale : unscaledVisibleH
+      const outDpr = getClampedDpr(outW, outH)
+
+      canvas.width = Math.max(1, Math.floor(outW * outDpr))
+      canvas.height = Math.max(1, Math.floor(outH * outDpr))
+      canvas.style.width = `${Math.floor(outW)}px`
+      canvas.style.height = `${Math.floor(outH)}px`
+
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('Could not get 2D canvas context')
+      ctx.setTransform(outDpr, 0, 0, outDpr, 0, 0)
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, outW, outH)
+
+      const innerW = Math.max(10, outW - marginPx * 2)
+      const innerH = Math.max(10, outH - marginPx * 2)
+      const fitScale = Math.min(innerW / (srcW / dpr), innerH / (srcH / dpr))
+      const drawW = (srcW / dpr) * fitScale
+      const drawH = (srcH / dpr) * fitScale
+      const drawX = (outW - drawW) / 2
+      const drawY = (outH - drawH) / 2
+
+      ctx.drawImage(tempCanvas, srcX, srcY, srcW, srcH, drawX, drawY, drawW, drawH)
+
+      return {
+        width: outW,
+        height: outH,
+      }
+    } finally {
+      tempCanvas.width = 0
+      tempCanvas.height = 0
     }
-  }
-
-  // Render full page to temp canvas, then compose cropped/margined/resized view onto target canvas
-  const tempCanvas = document.createElement('canvas')
-  tempCanvas.width = Math.max(1, Math.floor(viewport.width * dpr))
-  tempCanvas.height = Math.max(1, Math.floor(viewport.height * dpr))
-  const tempCtx = tempCanvas.getContext('2d')
-  if (!tempCtx) throw new Error('Could not get 2D canvas context')
-  tempCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
-
-  // @ts-expect-error - PDF.js v6 types support
-  await page.render({ canvasContext: tempCtx, viewport }).promise
-
-  const crop = geometry?.crop
-  const cropLeft = crop ? Math.max(0, Math.min(0.45, crop.left)) : 0
-  const cropRight = crop ? Math.max(0, Math.min(0.45, crop.right)) : 0
-  const cropTop = crop ? Math.max(0, Math.min(0.45, crop.top)) : 0
-  const cropBottom = crop ? Math.max(0, Math.min(0.45, crop.bottom)) : 0
-
-  const srcX = tempCanvas.width * cropLeft
-  const srcY = tempCanvas.height * cropTop
-  const srcW = Math.max(10, tempCanvas.width * (1 - cropLeft - cropRight))
-  const srcH = Math.max(10, tempCanvas.height * (1 - cropTop - cropBottom))
-
-  const marginPx = (geometry?.marginPt || 0) * scale
-  const unscaledVisibleW = viewport.width * (1 - cropLeft - cropRight) + (geometry?.marginPt || 0) * 2
-  const unscaledVisibleH = viewport.height * (1 - cropTop - cropBottom) + (geometry?.marginPt || 0) * 2
-  const outW = geometry?.targetPageSize ? geometry.targetPageSize.width * scale : unscaledVisibleW
-  const outH = geometry?.targetPageSize ? geometry.targetPageSize.height * scale : unscaledVisibleH
-
-  canvas.width = Math.max(1, Math.floor(outW * dpr))
-  canvas.height = Math.max(1, Math.floor(outH * dpr))
-  canvas.style.width = `${Math.floor(outW)}px`
-  canvas.style.height = `${Math.floor(outH)}px`
-
-  const ctx = canvas.getContext('2d')
-  if (!ctx) throw new Error('Could not get 2D canvas context')
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-  ctx.fillStyle = '#ffffff'
-  ctx.fillRect(0, 0, outW, outH)
-
-  const innerW = Math.max(10, outW - marginPx * 2)
-  const innerH = Math.max(10, outH - marginPx * 2)
-  const fitScale = Math.min(innerW / (srcW / dpr), innerH / (srcH / dpr))
-  const drawW = (srcW / dpr) * fitScale
-  const drawH = (srcH / dpr) * fitScale
-  const drawX = (outW - drawW) / 2
-  const drawY = (outH - drawH) / 2
-
-  ctx.drawImage(tempCanvas, srcX, srcY, srcW, srcH, drawX, drawY, drawW, drawH)
-  tempCanvas.width = 0
-  tempCanvas.height = 0
-
-  return {
-    width: outW,
-    height: outH,
+  } finally {
+    page.cleanup()
   }
 }
 
@@ -529,8 +550,9 @@ export async function extractPageTextItems(
   if (isBlank || originalPageIndex < 0) {
     return []
   }
+  let page: pdfjsLib.PDFPageProxy | null = null
   try {
-    const page = await pdfDoc.getPage(originalPageIndex + 1)
+    page = (await pdfDoc.getPage(originalPageIndex + 1)) as pdfjsLib.PDFPageProxy
     const effectiveRotation = ((rotation % 360) + 360) % 360
     const viewport = page.getViewport({ scale: 1.0, rotation: effectiveRotation })
     const textContent = await page.getTextContent()
@@ -701,6 +723,8 @@ export async function extractPageTextItems(
   } catch (err) {
     console.error('Failed to extract text from page:', err)
     return []
+  } finally {
+    page?.cleanup()
   }
 }
 
@@ -1211,8 +1235,8 @@ async function ensurePngOrJpgDataUrl(url: string): Promise<string> {
     const img = new Image()
     img.crossOrigin = 'anonymous'
     img.onload = () => {
+      const c = document.createElement('canvas')
       try {
-        const c = document.createElement('canvas')
         c.width = img.naturalWidth || img.width || 400
         c.height = img.naturalHeight || img.height || 400
         const ctx = c.getContext('2d')
@@ -1221,6 +1245,9 @@ async function ensurePngOrJpgDataUrl(url: string): Promise<string> {
         resolve(c.toDataURL('image/png'))
       } catch (err) {
         reject(err)
+      } finally {
+        c.width = 0
+        c.height = 0
       }
     }
     img.onerror = (e) => reject(new Error(`Failed to load image for embedding: ${String(e)}`))
@@ -1249,12 +1276,20 @@ export async function exportEditedPdf(
   pages: PDFPageItem[],
   annotations: Annotation[],
   originalFileName: string,
-  sourceDocs?: Record<string, { arrayBuffer: ArrayBuffer }>,
+  sourceDocs?: Record<string, { arrayBuffer: ArrayBuffer; name?: string }>,
   triggerDownload: boolean = true,
   securitySettings?: PdfSecuritySettings | null,
   options?: ExportPdfOptions
 ): Promise<Uint8Array> {
   options?.onProgress?.(5, 'Loading source PDF structures...')
+  const primaryEncInfo = await inspectPdfEncryption(new Uint8Array(originalBytes))
+  if (primaryEncInfo.encrypted) {
+    throw new Error(
+      primaryEncInfo.indeterminate
+        ? 'Could not safely verify PDF encryption headers for lossless export. Use "Optimize & Export PDF" (Balanced or Strong mode) to rasterize cleanly.'
+        : 'Source PDF remains encrypted with an unsupported cipher for lossless export. Use "Optimize & Export PDF" (Balanced or Strong mode) to generate a clean decrypted PDF.'
+    )
+  }
   const loadedPdfLibDocs = new Map<string, PDFDocument>()
   const primaryDoc = await PDFDocument.load(originalBytes, { ignoreEncryption: true })
   loadedPdfLibDocs.set('primary', primaryDoc)
@@ -1262,11 +1297,19 @@ export async function exportEditedPdf(
   if (sourceDocs) {
     for (const [docId, sDoc] of Object.entries(sourceDocs)) {
       if (!loadedPdfLibDocs.has(docId) && sDoc.arrayBuffer) {
+        const srcEncInfo = await inspectPdfEncryption(new Uint8Array(sDoc.arrayBuffer))
+        if (srcEncInfo.encrypted) {
+          throw new Error(
+            `Merged PDF "${docId}" remains encrypted with an unsupported cipher for lossless export. Use Balanced/Strong Optimize Export instead.`
+          )
+        }
         try {
           const lDoc = await PDFDocument.load(sDoc.arrayBuffer, { ignoreEncryption: true })
           loadedPdfLibDocs.set(docId, lDoc)
         } catch (e) {
-          console.error(`Failed to load source doc ${docId}:`, e)
+          throw new Error(
+            `Merged PDF "${sDoc.name || docId}" could not be loaded for export: ${e instanceof Error ? e.message : String(e)}`
+          )
         }
       }
     }
@@ -1322,7 +1365,10 @@ export async function exportEditedPdf(
       copiedPage.setRotation(degrees(pageRotation))
     } else {
       const srcDocId = pageItem.sourceDocId || 'primary'
-      const srcDoc = loadedPdfLibDocs.get(srcDocId) || primaryDoc
+      const srcDoc = loadedPdfLibDocs.get(srcDocId)
+      if (!srcDoc) {
+        throw new Error(`Missing source PDF document for page ${i + 1} (${srcDocId}).`)
+      }
       const [copied] = await targetDoc.copyPages(srcDoc, [pageItem.originalIndex])
       copied.setRotation(degrees(pageRotation))
       targetDoc.addPage(copied)
@@ -1706,17 +1752,23 @@ export async function exportEditedPdf(
         const loadedImages = await loadImageMapForAnnotations(markupAnns)
         const scaleFactor = 3.0
         const offscreenCanvas = document.createElement('canvas')
-        offscreenCanvas.width = Math.max(1, Math.floor(visibleWidth * scaleFactor))
-        offscreenCanvas.height = Math.max(1, Math.floor(visibleHeight * scaleFactor))
+        let dataUrl = ''
+        try {
+          offscreenCanvas.width = Math.max(1, Math.floor(visibleWidth * scaleFactor))
+          offscreenCanvas.height = Math.max(1, Math.floor(visibleHeight * scaleFactor))
 
-        const ctx = offscreenCanvas.getContext('2d')
-        if (ctx) {
-          ctx.scale(scaleFactor, scaleFactor)
-          drawAnnotationsToCanvas(ctx, markupAnns, visibleWidth, visibleHeight, loadedImages)
-
-          const dataUrl = offscreenCanvas.toDataURL('image/png')
+          const ctx = offscreenCanvas.getContext('2d')
+          if (ctx) {
+            ctx.scale(scaleFactor, scaleFactor)
+            drawAnnotationsToCanvas(ctx, markupAnns, visibleWidth, visibleHeight, loadedImages)
+            dataUrl = offscreenCanvas.toDataURL('image/png')
+          }
+        } finally {
           offscreenCanvas.width = 0
           offscreenCanvas.height = 0
+        }
+
+        if (dataUrl) {
           const pngImage = await targetDoc.embedPng(dataUrl)
 
           if (pageRotation === 0) {
@@ -1820,11 +1872,14 @@ export async function exportEditedPdf(
 export async function loadTempPdfProxy(pdfBytes: Uint8Array): Promise<pdfjsLib.PDFDocumentProxy> {
   const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(pdfBytes.slice(0)),
-    cMapUrl: getLocalAssetUrl('pdfjs/cmaps/'),
-    cMapPacked: true,
-    standardFontDataUrl: getLocalAssetUrl('pdfjs/standard_fonts/'),
+    ...getPdfJsAssetOptions(),
   })
-  return await loadingTask.promise
+  try {
+    return await loadingTask.promise
+  } catch (err) {
+    void loadingTask.destroy().catch(() => undefined)
+    throw err
+  }
 }
 
 /**
@@ -1840,24 +1895,28 @@ export async function renderExportedPageToDataUrl(
   }
 ): Promise<{ dataUrl: string; widthPt: number; heightPt: number }> {
   const page = await pdfDoc.getPage(pageIndex + 1)
-  const unscaled = page.getViewport({ scale: 1.0 })
-  const viewport = page.getViewport({ scale: options.scale })
   const tempCanvas = document.createElement('canvas')
-  tempCanvas.width = Math.max(1, Math.floor(viewport.width))
-  tempCanvas.height = Math.max(1, Math.floor(viewport.height))
-  const ctx = tempCanvas.getContext('2d')
-  if (!ctx) throw new Error('Could not get 2D canvas context')
-  ctx.fillStyle = '#ffffff'
-  ctx.fillRect(0, 0, tempCanvas.width, tempCanvas.height)
-  // @ts-expect-error - PDF.js v6 types support
-  await page.render({ canvasContext: ctx, viewport }).promise
-  const dataUrl = tempCanvas.toDataURL(options.format, options.quality ?? 0.92)
-  tempCanvas.width = 0
-  tempCanvas.height = 0
-  return {
-    dataUrl,
-    widthPt: unscaled.width,
-    heightPt: unscaled.height,
+  try {
+    const unscaled = page.getViewport({ scale: 1.0 })
+    const viewport = page.getViewport({ scale: options.scale })
+    tempCanvas.width = Math.max(1, Math.floor(viewport.width))
+    tempCanvas.height = Math.max(1, Math.floor(viewport.height))
+    const ctx = tempCanvas.getContext('2d')
+    if (!ctx) throw new Error('Could not get 2D canvas context')
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, tempCanvas.width, tempCanvas.height)
+    // @ts-expect-error - PDF.js v6 types support
+    await page.render({ canvasContext: ctx, viewport }).promise
+    const dataUrl = tempCanvas.toDataURL(options.format, options.quality ?? 0.92)
+    return {
+      dataUrl,
+      widthPt: unscaled.width,
+      heightPt: unscaled.height,
+    }
+  } finally {
+    tempCanvas.width = 0
+    tempCanvas.height = 0
+    page.cleanup()
   }
 }
 
@@ -1884,51 +1943,53 @@ export async function renderCompositePageToDataUrl(
   const docToRender =
     (pageItem.sourceDocId && sourceDocs?.[pageItem.sourceDocId]?.pdfDoc) || primaryPdfDoc
   const tempCanvas = document.createElement('canvas')
-  const { width, height } = await renderPdfPageToCanvas(
-    docToRender,
-    pageItem.originalIndex,
-    pageItem.rotation,
-    options.scale,
-    tempCanvas,
-    pageItem.isBlank,
-    pageItem.width,
-    pageItem.height,
-    {
-      crop: pageItem.crop,
-      marginPt: pageItem.marginPt,
-      targetPageSize: pageItem.targetPageSize,
-    }
-  )
-
-  const ctx = tempCanvas.getContext('2d')
-  if (ctx) {
-    const dpr = window.devicePixelRatio || 1
-    ctx.setTransform(dpr * options.scale, 0, 0, dpr * options.scale, 0, 0)
-    const logicalW = width / options.scale
-    const logicalH = height / options.scale
-    const pageAnns = annotations.filter((a) => a.pageIndex === pageIndex)
-    const loadedImages = await loadImageMapForAnnotations(pageAnns)
-    drawAnnotationsToCanvas(ctx, pageAnns, logicalW, logicalH, loadedImages)
-    drawDocumentOverlaysToCanvas(
-      ctx,
-      logicalW,
-      logicalH,
-      pageIndex,
-      totalPages,
-      options.watermark,
-      options.pageNumbers,
-      options.headerFooter
+  try {
+    const { width, height } = await renderPdfPageToCanvas(
+      docToRender,
+      pageItem.originalIndex,
+      pageItem.rotation,
+      options.scale,
+      tempCanvas,
+      pageItem.isBlank,
+      pageItem.width,
+      pageItem.height,
+      {
+        crop: pageItem.crop,
+        marginPt: pageItem.marginPt,
+        targetPageSize: pageItem.targetPageSize,
+      }
     )
-  }
 
-  const dataUrl = tempCanvas.toDataURL(options.format, options.quality ?? 0.92)
-  tempCanvas.width = 0
-  tempCanvas.height = 0
+    const ctx = tempCanvas.getContext('2d')
+    if (ctx) {
+      const dpr = getClampedDpr(width, height)
+      ctx.setTransform(dpr * options.scale, 0, 0, dpr * options.scale, 0, 0)
+      const logicalW = width / options.scale
+      const logicalH = height / options.scale
+      const pageAnns = annotations.filter((a) => a.pageIndex === pageIndex)
+      const loadedImages = await loadImageMapForAnnotations(pageAnns)
+      drawAnnotationsToCanvas(ctx, pageAnns, logicalW, logicalH, loadedImages)
+      drawDocumentOverlaysToCanvas(
+        ctx,
+        logicalW,
+        logicalH,
+        pageIndex,
+        totalPages,
+        options.watermark,
+        options.pageNumbers,
+        options.headerFooter
+      )
+    }
 
-  return {
-    dataUrl,
-    widthPt: width / options.scale,
-    heightPt: height / options.scale,
+    const dataUrl = tempCanvas.toDataURL(options.format, options.quality ?? 0.92)
+    return {
+      dataUrl,
+      widthPt: width / options.scale,
+      heightPt: height / options.scale,
+    }
+  } finally {
+    tempCanvas.width = 0
+    tempCanvas.height = 0
   }
 }
 

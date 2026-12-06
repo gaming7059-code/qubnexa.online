@@ -145,6 +145,7 @@ export interface SourcePdfDocument {
   name: string
   pdfDoc: any // pdfjsLib.PDFDocumentProxy
   arrayBuffer: ArrayBuffer
+  hasUnrecoverableEncryption?: boolean
 }
 
 export interface HistoryState {
@@ -180,6 +181,7 @@ export interface PdfDocumentInfo {
   pageCount: number
   fileSize: number
   isEncryptedSource: boolean
+  hasUnrecoverableEncryption?: boolean
   encryptionAlgorithm?: 'AES-256' | 'RC4'
   hasAcroForm: boolean
   hasXfaForm: boolean

@@ -55,6 +55,7 @@ export interface TTSProvider {
   downloadAudio?(
     text: string,
     options: TTSPlaybackOptions,
-    onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void
+    onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void,
+    signal?: AbortSignal
   ): Promise<GeneratedAudioOutput>
 }

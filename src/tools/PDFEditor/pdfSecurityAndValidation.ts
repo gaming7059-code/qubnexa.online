@@ -1,3 +1,4 @@
+import { PDFDocument } from 'pdf-lib'
 import { isEncrypted } from '@pdfsmaller/pdf-decrypt'
 import type * as pdfjsLib from 'pdfjs-dist'
 
@@ -141,15 +142,36 @@ export async function validateRasterImageFile(file: File): Promise<PdfValidation
  */
 export async function inspectPdfEncryption(
   pdfBytes: Uint8Array
-): Promise<{ encrypted: boolean; algorithm?: 'AES-256' | 'RC4' }> {
+): Promise<{ encrypted: boolean; indeterminate?: boolean; algorithm?: 'AES-256' | 'RC4'; error?: string }> {
   try {
     const info = await isEncrypted(pdfBytes)
-    return {
-      encrypted: Boolean(info.encrypted),
-      algorithm: info.algorithm,
+    if (info.encrypted) {
+      return {
+        encrypted: true,
+        algorithm: info.algorithm,
+      }
     }
-  } catch {
+
+    const pdfDoc = await PDFDocument.load(pdfBytes, {
+      ignoreEncryption: true,
+      updateMetadata: false,
+    })
+    if (pdfDoc.isEncrypted || pdfDoc.context.trailerInfo.Encrypt !== undefined) {
+      return {
+        encrypted: true,
+        indeterminate: true,
+        error: 'PDF trailer references an unsupported or malformed encryption dictionary.',
+      }
+    }
+
     return { encrypted: false }
+  } catch (err) {
+    // Fail closed so malformed /Encrypt dictionaries never bypass encryption checks into ignoreEncryption exports
+    return {
+      encrypted: true,
+      indeterminate: true,
+      error: err instanceof Error ? err.message : 'Unable to verify PDF encryption headers.',
+    }
   }
 }
 

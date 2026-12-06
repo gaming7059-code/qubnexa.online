@@ -5,11 +5,9 @@
  */
 
 import * as pdfjsLib from 'pdfjs-dist'
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import { ensurePdfJsWorker, getPdfJsAssetOptions } from './pdfJsConfig.ts'
 
-if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
-}
+ensurePdfJsWorker()
 
 export interface PdfExtractionResult {
   success: boolean
@@ -20,6 +18,23 @@ export interface PdfExtractionResult {
 }
 
 export const MAX_PDF_FILE_SIZE = 50 * 1024 * 1024 // 50 MB
+export const MAX_PDF_EXTRACTION_PAGES = 500
+
+function hasPdfMagicHeader(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.length, 1024)
+  for (let i = 0; i <= limit - 5; i++) {
+    if (
+      bytes[i] === 0x25 && // %
+      bytes[i + 1] === 0x50 && // P
+      bytes[i + 2] === 0x44 && // D
+      bytes[i + 3] === 0x46 && // F
+      bytes[i + 4] === 0x2d // -
+    ) {
+      return true
+    }
+  }
+  return false
+}
 
 /**
  * Validates whether a file is a valid PDF within size limits.
@@ -59,13 +74,23 @@ export async function extractTextFromPdf(
     return { success: false, error: validation.error }
   }
 
+  let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null
   let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null
 
   try {
     const arrayBuffer = await file.arrayBuffer()
-    const loadingTask = pdfjsLib.getDocument({
-      data: new Uint8Array(arrayBuffer),
+    const bytes = new Uint8Array(arrayBuffer)
+    if (!hasPdfMagicHeader(bytes)) {
+      return {
+        success: false,
+        error: 'The selected file does not contain a valid %PDF- header.',
+      }
+    }
+
+    loadingTask = pdfjsLib.getDocument({
+      data: bytes,
       useSystemFonts: true,
+      ...getPdfJsAssetOptions(),
     })
 
     pdfDoc = await loadingTask.promise
@@ -79,6 +104,14 @@ export async function extractTextFromPdf(
       }
     }
 
+    if (totalPages > MAX_PDF_EXTRACTION_PAGES) {
+      return {
+        success: false,
+        error: `PDF has ${totalPages} pages, which exceeds the ${MAX_PDF_EXTRACTION_PAGES}-page browser safety limit.`,
+        pageCount: totalPages,
+      }
+    }
+
     const pageTexts: string[] = []
 
     for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
@@ -87,26 +120,28 @@ export async function extractTextFromPdf(
       }
 
       const page = await pdfDoc.getPage(pageNum)
-      const textContent = await page.getTextContent()
+      try {
+        const textContent = await page.getTextContent()
 
-      // Assemble text items into coherent page string
-      const items = textContent.items as Array<{ str?: string; hasEOL?: boolean }>
-      let pageText = ''
+        const items = textContent.items as Array<{ str?: string; hasEOL?: boolean }>
+        let pageText = ''
 
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i]
-        if (typeof item.str === 'string') {
-          pageText += item.str
-          if (item.hasEOL) {
-            pageText += '\n'
-          } else if (i < items.length - 1 && !item.str.endsWith(' ')) {
-            pageText += ' '
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i]
+          if (typeof item.str === 'string') {
+            pageText += item.str
+            if (item.hasEOL) {
+              pageText += '\n'
+            } else if (i < items.length - 1 && !item.str.endsWith(' ')) {
+              pageText += ' '
+            }
           }
         }
-      }
 
-      pageTexts.push(pageText.trim())
-      page.cleanup()
+        pageTexts.push(pageText.trim())
+      } finally {
+        page.cleanup()
+      }
     }
 
     const fullText = pageTexts.join('\n\n')
@@ -119,9 +154,12 @@ export async function extractTextFromPdf(
       isScanned,
     }
   } catch (err) {
+    const errObj = err as { name?: string; message?: string }
     const errorMsg = err instanceof Error ? err.message : String(err)
+    const errName = (errObj?.name || '').toLowerCase()
 
     if (
+      errName.includes('password') ||
       errorMsg.toLowerCase().includes('password') ||
       errorMsg.toLowerCase().includes('encrypted')
     ) {
@@ -134,7 +172,8 @@ export async function extractTextFromPdf(
 
     if (
       errorMsg.toLowerCase().includes('corrupted') ||
-      errorMsg.toLowerCase().includes('format error')
+      errorMsg.toLowerCase().includes('format error') ||
+      errName.includes('invalidpdf')
     ) {
       return {
         success: false,
@@ -149,9 +188,17 @@ export async function extractTextFromPdf(
   } finally {
     if (pdfDoc) {
       try {
-        await pdfDoc.cleanup()
+        const closable = pdfDoc as unknown as { destroy?: () => Promise<void>; cleanup?: () => Promise<void> }
+        await (typeof closable.destroy === 'function' ? closable.destroy() : closable.cleanup?.())
       } catch {
         // Ignore cleanup failure
+      }
+    }
+    if (loadingTask) {
+      try {
+        await loadingTask.destroy()
+      } catch {
+        // Ignore task teardown failure
       }
     }
   }

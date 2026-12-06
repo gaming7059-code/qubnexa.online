@@ -8,7 +8,11 @@ import {
   Upload,
   AlignLeft,
   Clock,
+  AlertCircle,
 } from 'lucide-react'
+import { cleanSubtitles } from './subtitleUtils'
+
+const MAX_SUBTITLE_FILE_BYTES = 10 * 1024 * 1024
 
 const SAMPLE_SRT = `1
 00:00:01,200 --> 00:00:03,800
@@ -51,101 +55,20 @@ export const SubtitleCleaner: React.FC = () => {
 
   // UI state
   const [copied, setCopied] = useState(false)
-
-  // Time shift helper for SRT timestamps (00:00:01,200)
-  const shiftTimestamp = (timeStr: string, offsetSec: number): string => {
-    const parts = timeStr.trim().replace(',', '.').split(':')
-    if (parts.length < 3) return timeStr
-
-    const hours = parseFloat(parts[0]) || 0
-    const minutes = parseFloat(parts[1]) || 0
-    const seconds = parseFloat(parts[2]) || 0
-
-    const totalSeconds = Math.max(0, hours * 3600 + minutes * 60 + seconds + offsetSec)
-
-    const newH = Math.floor(totalSeconds / 3600)
-    const newM = Math.floor((totalSeconds % 3600) / 60)
-    const newS = totalSeconds % 60
-    const secWhole = Math.floor(newS)
-    const ms = Math.round((newS - secWhole) * 1000)
-
-    const pad = (n: number, z = 2) => String(n).padStart(z, '0')
-    return `${pad(newH)}:${pad(newM)}:${pad(secWhole)},${pad(ms, 3)}`
-  }
+  const [uploadError, setUploadError] = useState<string | null>(null)
 
   // Clean Subtitle Algorithm
-  const cleanedResult = useMemo(() => {
-    if (!rawSubtitles.trim()) return ''
-
-    const lines = rawSubtitles.split(/\r?\n/)
-    const outputLines: string[] = []
-
-    for (let i = 0; i < lines.length; i++) {
-      let line = lines[i].trim()
-
-      if (!line) {
-        if (!joinAsParagraphs && outputLines.length > 0 && outputLines[outputLines.length - 1] !== '') {
-          outputLines.push('')
-        }
-        continue
-      }
-
-      // Ignore WEBVTT headers
-      if (line.startsWith('WEBVTT') || line.startsWith('NOTE') || line.startsWith('STYLE')) {
-        continue
-      }
-
-      // 1. Remove Sequence numbers (lone integers)
-      if (removeSequenceNumbers && /^\d+$/.test(line)) {
-        continue
-      }
-
-      // 2. Handle Timestamp line (00:00:01,000 --> 00:00:04,000)
-      if (line.includes('-->')) {
-        if (removeTimestamps) {
-          continue
-        } else if (timeOffsetSeconds !== 0) {
-          // Shift time
-          const arrowSplit = line.split('-->')
-          if (arrowSplit.length === 2) {
-            line = `${shiftTimestamp(arrowSplit[0], timeOffsetSeconds)} --> ${shiftTimestamp(
-              arrowSplit[1],
-              timeOffsetSeconds
-            )}`
-          }
-        }
-      }
-
-      // 3. Strip HTML Tags
-      if (removeHtmlTags) {
-        line = line.replace(/<\/?[^>]+(>|$)/g, '')
-      }
-
-      // 4. Strip Sound Effect cues [laughter], (applause), [MUSIC PLAYING]
-      if (removeSoundEffects) {
-        line = line.replace(/\[[^\]]*\]/g, '').replace(/\([^)]*\)/g, '').trim()
-      }
-
-      // 5. Strip Speaker Labels (e.g. "SPEAKER 1:", "NARRATOR:", "JOHN SMITH:")
-      if (removeSpeakerLabels) {
-        line = line.replace(/^(?:>>\s*)?[A-Z0-9\s._'-]{2,25}:\s*/i, '').trim()
-      }
-
-      if (!line) continue
-
-      // 6. Deduplicate repeated consecutive lines
-      if (removeDuplicateLines && outputLines.length > 0 && outputLines[outputLines.length - 1] === line) {
-        continue
-      }
-
-      outputLines.push(line)
-    }
-
-    if (joinAsParagraphs) {
-      return outputLines.filter(Boolean).join(' ')
-    }
-
-    return outputLines.join('\n')
+  const cleanedOutput = useMemo(() => {
+    return cleanSubtitles(rawSubtitles, {
+      removeTimestamps,
+      removeSequenceNumbers,
+      removeSoundEffects,
+      removeSpeakerLabels,
+      removeHtmlTags,
+      removeDuplicateLines,
+      joinAsParagraphs,
+      timeOffsetSeconds,
+    })
   }, [
     rawSubtitles,
     removeTimestamps,
@@ -158,37 +81,58 @@ export const SubtitleCleaner: React.FC = () => {
     timeOffsetSeconds,
   ])
 
+  const cleanedResult = cleanedOutput.text
+  const outputExtension = cleanedOutput.format
+
   // File Upload
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
 
+    if (file.size <= 0) {
+      setUploadError('Uploaded subtitle file is empty.')
+      return
+    }
+    if (file.size > MAX_SUBTITLE_FILE_BYTES) {
+      setUploadError('Subtitle file exceeds the 10 MB browser limit.')
+      return
+    }
+
+    setUploadError(null)
     const reader = new FileReader()
     reader.onload = (event) => {
-      const text = event.target?.result as string
+      const text = typeof event.target?.result === 'string' ? event.target.result : ''
       if (text) setRawSubtitles(text)
+    }
+    reader.onerror = () => {
+      setUploadError('Failed to read the subtitle file.')
     }
     reader.readAsText(file)
   }
 
   const handleCopy = async () => {
+    if (!cleanedResult.trim()) return
     try {
       await navigator.clipboard.writeText(cleanedResult)
       setCopied(true)
       setTimeout(() => setCopied(false), 2000)
     } catch {
-      // fallback
+      setUploadError('Clipboard access was denied by your browser.')
     }
   }
 
   const handleDownload = () => {
-    const isSrt = !removeTimestamps
-    const ext = isSrt ? 'srt' : 'txt'
+    if (!cleanedResult.trim()) return
     const blob = new Blob([cleanedResult], { type: 'text/plain;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
-    link.href = URL.createObjectURL(blob)
-    link.download = `cleaned-subtitles.${ext}`
+    link.href = url
+    link.download = `cleaned-subtitles.${outputExtension}`
+    document.body.appendChild(link)
     link.click()
+    document.body.removeChild(link)
+    setTimeout(() => URL.revokeObjectURL(url), 1500)
   }
 
   return (
@@ -213,7 +157,8 @@ export const SubtitleCleaner: React.FC = () => {
           <button
             type="button"
             onClick={handleCopy}
-            className="px-3.5 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 text-xs font-semibold flex items-center gap-1.5 transition-all"
+            disabled={!cleanedResult.trim()}
+            className="px-3.5 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 transition-all"
           >
             {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
             {copied ? 'Copied' : 'Copy Clean Text'}
@@ -221,10 +166,11 @@ export const SubtitleCleaner: React.FC = () => {
           <button
             type="button"
             onClick={handleDownload}
-            className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-all"
+            disabled={!cleanedResult.trim()}
+            className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition-all"
           >
             <Download className="h-3.5 w-3.5" />
-            Download {removeTimestamps ? '.txt' : '.srt'}
+            Download .{outputExtension}
           </button>
         </div>
       </div>
@@ -254,6 +200,12 @@ export const SubtitleCleaner: React.FC = () => {
               placeholder="Paste SRT or VTT subtitle content..."
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white text-xs font-mono focus:ring-2 focus:ring-blue-500 focus:outline-none transition-all leading-relaxed"
             />
+            {uploadError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{uploadError}</span>
+              </div>
+            )}
           </div>
 
           {/* Cleaning Rules */}
@@ -375,7 +327,7 @@ export const SubtitleCleaner: React.FC = () => {
               </div>
 
               <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-900/40 text-blue-600 dark:text-blue-300">
-                {removeTimestamps ? 'Plain Text Mode' : 'Clean SRT Mode'}
+                {outputExtension === 'vtt' ? 'Clean VTT Mode' : outputExtension === 'srt' ? 'Clean SRT Mode' : 'Plain Text Mode'}
               </span>
             </div>
 

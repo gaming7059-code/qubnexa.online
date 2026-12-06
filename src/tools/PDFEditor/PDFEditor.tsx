@@ -217,9 +217,31 @@ const SidebarThumbnail: React.FC<{
   sourceDocs?: Record<string, SourcePdfDocument>
 }> = ({ page, pdfDoc, sourceDocs }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [isVisible, setIsVisible] = useState(false)
   const [rendered, setRendered] = useState(false)
 
   useEffect(() => {
+    const el = containerRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setIsVisible(true)
+      return
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIsVisible(true)
+          observer.disconnect()
+        }
+      },
+      { rootMargin: '180px' }
+    )
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (!isVisible) return
     let cancelled = false
     const canvas = canvasRef.current
     if (!canvas) return
@@ -267,10 +289,13 @@ const SidebarThumbnail: React.FC<{
     return () => {
       cancelled = true
     }
-  }, [page, pdfDoc, sourceDocs])
+  }, [isVisible, page, pdfDoc, sourceDocs])
 
   return (
-    <div className="relative w-12 sm:w-14 h-16 sm:h-20 flex items-center justify-center bg-white dark:bg-[#11182D] rounded-sm shadow-2xs overflow-hidden flex-shrink-0 border border-slate-200/80 dark:border-slate-700/80">
+    <div
+      ref={containerRef}
+      className="relative w-12 sm:w-14 h-16 sm:h-20 flex items-center justify-center bg-white dark:bg-[#11182D] rounded-sm shadow-2xs overflow-hidden flex-shrink-0 border border-slate-200/80 dark:border-slate-700/80"
+    >
       <canvas
         ref={canvasRef}
         className="max-w-full max-h-full object-contain"
@@ -456,14 +481,28 @@ export const PDFEditor: React.FC = () => {
     setSelectedAnnotationId(null)
   }, [redoStack, pages, annotations, currentPageIndex])
 
-  // Process File Loading
+  // Process File Loading (guards against concurrent load races, unmount leaks, and unrecovered encryption)
+  const loadRequestIdRef = useRef(0)
+  const isMountedRef = useRef(true)
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
+
   const handleLoadFile = async (file: File, password?: string) => {
+    const requestId = ++loadRequestIdRef.current
     setIsLoading(true)
     setErrorMessage(null)
 
     try {
       const previousDoc = loadedPdfRef.current
       const result = await loadPdfData(file, password)
+      if (!isMountedRef.current || requestId !== loadRequestIdRef.current) {
+        void destroyPdfDocSafely(result.pdfDoc, result.sourceDocs)
+        return
+      }
       if (previousDoc) {
         void destroyPdfDocSafely(previousDoc.pdfDoc, previousDoc.sourceDocs)
       }
@@ -498,11 +537,16 @@ export const PDFEditor: React.FC = () => {
       setPendingProtectedFile(null)
       setPasswordPromptError(null)
       showToast(
-        'success',
-        'PDF Loaded Successfully',
-        `${result.pages.length} ${result.pages.length === 1 ? 'page' : 'pages'} loaded in local memory`
+        result.documentInfo?.hasUnrecoverableEncryption ? 'info' : 'success',
+        result.documentInfo?.hasUnrecoverableEncryption
+          ? 'Encrypted PDF Opened (View / Rasterize Only)'
+          : 'PDF Loaded Successfully',
+        result.documentInfo?.hasUnrecoverableEncryption
+          ? 'This cipher could not be losslessly decrypted; use Optimize & Export (Balanced/Strong) to save.'
+          : `${result.pages.length} ${result.pages.length === 1 ? 'page' : 'pages'} loaded in local memory`
       )
     } catch (err: unknown) {
+      if (!isMountedRef.current || requestId !== loadRequestIdRef.current) return
       console.error('[PDF ERROR] Failed to load PDF in handleLoadFile:', err)
       const errName = (err as { name?: string })?.name || ''
       const errMsg = (err as { message?: string })?.message || ''
@@ -534,7 +578,9 @@ export const PDFEditor: React.FC = () => {
         )
       }
     } finally {
-      setIsLoading(false)
+      if (isMountedRef.current && requestId === loadRequestIdRef.current) {
+        setIsLoading(false)
+      }
     }
   }
 

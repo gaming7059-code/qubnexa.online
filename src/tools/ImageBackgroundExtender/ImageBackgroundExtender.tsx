@@ -5,7 +5,9 @@ import {
   Download,
   Palette,
   Image as ImageIcon,
+  AlertCircle,
 } from 'lucide-react'
+import { validateImageFile } from '../../utils/imageResizer'
 
 interface AspectPreset {
   name: string
@@ -67,23 +69,47 @@ export const ImageBackgroundExtender: React.FC = () => {
   const [subjectScale, setSubjectScale] = useState(85) // percentage
   const [addShadow, setAddShadow] = useState(true)
   const [borderRadius, setBorderRadius] = useState(12)
+  const [uploadError, setUploadError] = useState<string | null>(null)
 
-  // Output Canvas
+  // Output Canvas & Object URL cleanup
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const sourceObjectUrlRef = useRef<string | null>(null)
 
-  // Handle User File Upload
+  useEffect(() => {
+    return () => {
+      if (sourceObjectUrlRef.current) {
+        URL.revokeObjectURL(sourceObjectUrlRef.current)
+      }
+    }
+  }, [])
+
+  // Handle User File Upload cleanly with MIME + size + decode validation
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
 
-    const reader = new FileReader()
-    reader.onload = (event) => {
-      const result = event.target?.result as string
-      const img = new Image()
-      img.src = result
-      img.onload = () => setImageElement(img)
+    const validation = validateImageFile(file)
+    if (!validation.valid) {
+      setUploadError(validation.error || 'Unsupported image format.')
+      return
     }
-    reader.readAsDataURL(file)
+
+    setUploadError(null)
+    const objectUrl = URL.createObjectURL(file)
+    const img = new Image()
+    img.onload = () => {
+      if (sourceObjectUrlRef.current) {
+        URL.revokeObjectURL(sourceObjectUrlRef.current)
+      }
+      sourceObjectUrlRef.current = objectUrl
+      setImageElement(img)
+    }
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl)
+      setUploadError('Could not decode this image file. Please try PNG, JPG, or WebP.')
+    }
+    img.src = objectUrl
   }
 
   // Draw extended canvas
@@ -114,9 +140,11 @@ export const ImageBackgroundExtender: React.FC = () => {
       ctx.fillStyle = grad
       ctx.fillRect(0, 0, targetW, targetH)
     } else if (fillMode === 'blur_backdrop' || fillMode === 'edge_mirror') {
-      // Scale up original image to fill canvas, then blur
+      // Scale up original image to fill canvas, then blur when ctx.filter is supported
       ctx.save()
-      ctx.filter = `blur(${blurAmount}px) brightness(0.85)`
+      if ('filter' in ctx) {
+        ctx.filter = `blur(${blurAmount}px) brightness(0.85)`
+      }
 
       // Cover scaling calculation
       const scaleX = targetW / imageElement.naturalWidth
@@ -185,12 +213,26 @@ export const ImageBackgroundExtender: React.FC = () => {
   // Download Output PNG
   const handleDownload = () => {
     const canvas = canvasRef.current
-    if (!canvas) return
+    if (!canvas || !imageElement) return
 
-    const link = document.createElement('a')
-    link.download = `extended-${selectedPreset.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.png`
-    link.href = canvas.toDataURL('image/png')
-    link.click()
+    try {
+      canvas.toBlob((blob) => {
+        if (!blob) {
+          setUploadError('Failed to export extended image PNG.')
+          return
+        }
+        const url = URL.createObjectURL(blob)
+        const link = document.createElement('a')
+        link.download = `extended-${selectedPreset.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.png`
+        link.href = url
+        document.body.appendChild(link)
+        link.click()
+        document.body.removeChild(link)
+        setTimeout(() => URL.revokeObjectURL(url), 1500)
+      }, 'image/png')
+    } catch {
+      setUploadError('Failed to export extended image PNG.')
+    }
   }
 
   return (
@@ -237,9 +279,18 @@ export const ImageBackgroundExtender: React.FC = () => {
               <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                 Click to browse or drag & drop image
               </span>
-              <span className="text-[11px] text-slate-400 mt-1">Supports PNG, JPG, WebP</span>
-              <input type="file" accept="image/*" onChange={handleFileUpload} className="hidden" />
+              <span className="text-[11px] text-slate-400 mt-1">Supports PNG, JPG, WebP (up to 50 MB)</span>
+              <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleFileUpload} className="hidden" />
             </label>
+            {uploadError && (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{uploadError}</span>
+              </div>
+            )}
           </div>
 
           {/* Aspect Ratio Presets */}

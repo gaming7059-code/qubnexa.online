@@ -11,11 +11,95 @@ export interface UrlValidationResult {
   error?: string
 }
 
+function isPrivateIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) {
+    return false
+  }
+  if (a === 10 || a === 127 || a === 0) return true
+  if (a === 169 && b === 254) return true
+  if (a === 192 && b === 168) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a >= 224) return true
+  return false
+}
+
+function parseIpv4Part(part: string): number | null {
+  if (/^0x[0-9a-f]+$/i.test(part)) return parseInt(part, 16)
+  if (/^0[0-7]+$/.test(part)) return parseInt(part, 8)
+  if (/^\d+$/.test(part)) return parseInt(part, 10)
+  return null
+}
+
+function parseIpv4Tuple(host: string): [number, number, number, number] | null {
+  const parts = host.split('.')
+  if (parts.length < 1 || parts.length > 4) return null
+  const nums: number[] = []
+  for (const p of parts) {
+    const n = parseIpv4Part(p)
+    if (n === null || !Number.isFinite(n) || n < 0) return null
+    nums.push(n)
+  }
+  if (nums.length === 1) {
+    const v = nums[0]
+    if (v > 0xffffffff) return null
+    return [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]
+  }
+  if (nums.length === 2) {
+    if (nums[0] > 0xff || nums[1] > 0xffffff) return null
+    return [nums[0], (nums[1] >>> 16) & 0xff, (nums[1] >>> 8) & 0xff, nums[1] & 0xff]
+  }
+  if (nums.length === 3) {
+    if (nums[0] > 0xff || nums[1] > 0xff || nums[2] > 0xffff) return null
+    return [nums[0], nums[1], (nums[2] >>> 8) & 0xff, nums[2] & 0xff]
+  }
+  if (nums.some((n) => n > 0xff)) return null
+  return [nums[0], nums[1], nums[2], nums[3]]
+}
+
+function parseIpv6Hextets(host: string): number[] | null {
+  const withoutZone = host.split('%')[0]
+  const doubleColonParts = withoutZone.split('::')
+  if (doubleColonParts.length > 2) return null
+
+  const parseSegment = (segment: string): number[] | null => {
+    if (!segment) return []
+    const tokens = segment.split(':')
+    const out: number[] = []
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return null
+        const ipv4 = parseIpv4Tuple(tok)
+        if (!ipv4) return null
+        out.push(((ipv4[0] << 8) | ipv4[1]) & 0xffff, ((ipv4[2] << 8) | ipv4[3]) & 0xffff)
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null
+        out.push(parseInt(tok, 16))
+      }
+    }
+    return out
+  }
+
+  const head = parseSegment(doubleColonParts[0])
+  if (!head) return null
+  if (doubleColonParts.length === 1) {
+    return head.length === 8 ? head : null
+  }
+  const tail = parseSegment(doubleColonParts[1])
+  if (!tail) return null
+  const missing = 8 - head.length - tail.length
+  if (missing < 1) return null
+  return [...head, ...Array<number>(missing).fill(0), ...tail]
+}
+
 /**
- * Checks whether a hostname is a private, loopback, link-local, or internal address.
+ * Checks whether a hostname is a private, loopback, link-local, single-label, or internal address.
  */
 export function isPrivateOrInternalHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!host) return true
 
   if (
     host === 'localhost' ||
@@ -30,33 +114,37 @@ export function isPrivateOrInternalHost(hostname: string): boolean {
     return true
   }
 
-  // IPv6 private / link-local ranges (fc00::/7, fe80::/10, ::ffff:127/10/etc.)
+  // IPv6 loopback, link-local fe80::/10, ULA fc00::/7, multicast ff00::/8, IPv4-mapped/compatible, NAT64
   if (host.includes(':')) {
-    if (
-      host.startsWith('fe80:') ||
-      host.startsWith('fc') ||
-      host.startsWith('fd') ||
-      host.startsWith('::ffff:')
-    ) {
-      return true
+    const h = parseIpv6Hextets(host)
+    if (!h) return true
+    const allZero = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && h[6] === 0
+    if (allZero && (h[7] === 0 || h[7] === 1)) return true // :: and ::1
+    if ((h[0] & 0xffc0) === 0xfe80) return true // fe80::/10 (fe80..febf)
+    if ((h[0] & 0xfe00) === 0xfc00) return true // fc00::/7 (fc00..fdff)
+    if ((h[0] & 0xff00) === 0xff00) return true // ff00::/8 multicast
+
+    const isIpv4CompatOrMapped = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && (h[5] === 0 || h[5] === 0xffff)
+    const isNat64 = h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0
+    if (isIpv4CompatOrMapped || isNat64) {
+      const a = (h[6] >>> 8) & 0xff
+      const b = h[6] & 0xff
+      const c = (h[7] >>> 8) & 0xff
+      const d = h[7] & 0xff
+      return isPrivateIpv4Octets(a, b, c, d)
     }
     return false
   }
 
-  // IPv4 dotted quad or integer decimal forms
-  if (/^\d+$/.test(host)) {
-    return true
+  // IPv4 decimal / octal / hex / shorthand forms
+  const ipv4 = parseIpv4Tuple(host)
+  if (ipv4) {
+    return isPrivateIpv4Octets(ipv4[0], ipv4[1], ipv4[2], ipv4[3])
   }
 
-  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
-  if (ipv4Match) {
-    const a = Number(ipv4Match[1])
-    const b = Number(ipv4Match[2])
-    if (a === 10 || a === 127 || a === 0) return true
-    if (a === 169 && b === 254) return true
-    if (a === 192 && b === 168) return true
-    if (a === 172 && b >= 16 && b <= 31) return true
-    if (a === 100 && b >= 64 && b <= 127) return true
+  // Single-label internal hostnames (e.g., http://intranet./ or http://redis/)
+  if (!host.includes('.')) {
+    return true
   }
 
   return false
@@ -66,8 +154,8 @@ export function isPrivateOrInternalHost(hostname: string): boolean {
  * Checks strict domain/subdomain ownership without substring spoofing.
  */
 export function hostMatchesDomain(hostname: string, domain: string): boolean {
-  const lowerHost = hostname.toLowerCase()
-  const lowerDomain = domain.toLowerCase()
+  const lowerHost = hostname.toLowerCase().replace(/\.+$/, '')
+  const lowerDomain = domain.toLowerCase().replace(/\.+$/, '')
   return lowerHost === lowerDomain || lowerHost.endsWith(`.${lowerDomain}`)
 }
 
@@ -116,11 +204,12 @@ export function validateAndNormalizeUrl(rawInput: string, currentOrigin?: string
     }
   }
 
-  if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) {
+  const isSameOrigin = Boolean(currentOrigin && parsed.origin === currentOrigin)
+  const cleanHost = parsed.hostname.toLowerCase().replace(/\.+$/, '').replace(/^\[|\]$/g, '')
+  if (!cleanHost || (!isSameOrigin && !cleanHost.includes('.') && !cleanHost.includes(':'))) {
     return { valid: false, error: 'Invalid URL hostname.' }
   }
 
-  const isSameOrigin = Boolean(currentOrigin && parsed.origin === currentOrigin)
   if (!isSameOrigin && isPrivateOrInternalHost(parsed.hostname)) {
     return {
       valid: false,
