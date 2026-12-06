@@ -3,8 +3,8 @@ import assert from 'node:assert'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { resolvePagesRequest } from '../../functions/_middleware.ts'
-import { handleContactPost } from '../../functions/api/contact.ts'
+import { isPreviewPagesDevHost, resolvePagesRequest } from '../../functions/_middleware.ts'
+import { handleContactPost, isAllowedContactOrigin } from '../../functions/api/contact.ts'
 import { getFullUrl, normalizeCanonicalPath } from './seo.ts'
 
 const __filename = fileURLToPath(import.meta.url)
@@ -360,4 +360,171 @@ test('/api/contact enforces same-origin POST, mandatory timestamp, honeypot, Tur
     }
   )
   assert.strictEqual(okRes.status, 200)
+})
+
+test('Cloudflare middleware enforces canonical qubnexa.online over qubnexa-online.pages.dev, tags previews noindex, and blocks host spoofing', async () => {
+  const validNonRoot = new Set(['/tools', '/tools/json-formatter'])
+  const fetchAsset = createMockAssetsFetch(validNonRoot)
+  const next = async () => new Response('{"ok":true}', { status: 200 })
+
+  // 1. Exact production Pages hostname 301-redirects to https://qubnexa.online, preserving path & query
+  for (const [reqUrl, expectedLocation] of [
+    ['https://qubnexa-online.pages.dev/', 'https://qubnexa.online/'],
+    ['https://qubnexa-online.pages.dev/tools/json-formatter?sample=1&tab=tree', 'https://qubnexa.online/tools/json-formatter?sample=1&tab=tree'],
+    ['https://qubnexa-online.pages.dev/tools/?ref=nav', 'https://qubnexa.online/tools/?ref=nav'],
+    ['https://qubnexa-online.pages.dev//evil.com?x=1', 'https://qubnexa.online/evil.com?x=1'],
+  ]) {
+    const res = await resolvePagesRequest(new Request(reqUrl, { method: 'GET' }), fetchAsset, next)
+    assert.strictEqual(res.status, 301, `Expected 301 for ${reqUrl}, got ${res.status}`)
+    assert.strictEqual(res.headers.get('location'), expectedLocation)
+    assert.strictEqual(res.headers.get('x-robots-tag'), null)
+  }
+
+  // HEAD on qubnexa-online.pages.dev redirects identically, and following Location reaches 200 with zero loops
+  const headPagesRes = await resolvePagesRequest(
+    new Request('https://qubnexa-online.pages.dev/tools/json-formatter?a=1', { method: 'HEAD' }),
+    fetchAsset,
+    next
+  )
+  assert.strictEqual(headPagesRes.status, 301)
+  assert.strictEqual(headPagesRes.headers.get('location'), 'https://qubnexa.online/tools/json-formatter?a=1')
+
+  const followedRes = await resolvePagesRequest(new Request(headPagesRes.headers.get('location')!), fetchAsset, next)
+  assert.strictEqual(followedRes.status, 200)
+  assert.strictEqual(followedRes.headers.get('location'), null)
+  assert.strictEqual(followedRes.headers.get('x-robots-tag'), null)
+
+  // 2. Custom domains (apex + www) remain 200 in middleware with no noindex on valid pages
+  for (const prodUrl of ['https://qubnexa.online/', 'https://qubnexa.online/tools', 'https://www.qubnexa.online/', 'https://www.qubnexa.online/tools']) {
+    const prodRes = await resolvePagesRequest(new Request(prodUrl), fetchAsset, next)
+    assert.strictEqual(prodRes.status, 200, `Expected 200 for ${prodUrl}`)
+    assert.strictEqual(prodRes.headers.get('location'), null)
+    assert.strictEqual(prodRes.headers.get('x-robots-tag'), null)
+  }
+
+  // 3. Preview hostnames under qubnexa-online.pages.dev stay on preview host and always receive X-Robots-Tag: noindex, nofollow
+  for (const previewHost of ['preview-abc123.qubnexa-online.pages.dev', 'feature-seo.qubnexa-online.pages.dev']) {
+    assert.strictEqual(isPreviewPagesDevHost(previewHost), true)
+
+    const previewHome = await resolvePagesRequest(new Request(`https://${previewHost}/`), fetchAsset, next)
+    assert.strictEqual(previewHome.status, 200)
+    assert.strictEqual(previewHome.headers.get('location'), null)
+    assert.strictEqual(previewHome.headers.get('x-robots-tag'), 'noindex, nofollow')
+
+    const previewSlash = await resolvePagesRequest(new Request(`https://${previewHost}/tools/?q=1`), fetchAsset, next)
+    assert.strictEqual(previewSlash.status, 301)
+    assert.strictEqual(previewSlash.headers.get('location'), `https://${previewHost}/tools?q=1`)
+    assert.strictEqual(previewSlash.headers.get('x-robots-tag'), 'noindex, nofollow')
+
+    const previewMissing = await resolvePagesRequest(new Request(`https://${previewHost}/missing`), fetchAsset, next)
+    assert.strictEqual(previewMissing.status, 404)
+    assert.strictEqual(previewMissing.headers.get('x-robots-tag'), 'noindex, nofollow')
+
+    const previewApi = await resolvePagesRequest(
+      new Request(`https://${previewHost}/api/contact`, { method: 'POST' }),
+      fetchAsset,
+      next
+    )
+    assert.strictEqual(previewApi.status, 200)
+    assert.strictEqual(previewApi.headers.get('x-robots-tag'), 'noindex, nofollow')
+  }
+
+  // 4. Host-header spoofing and X-Forwarded-Host injection must never poison redirects or bypass host checks
+  const forwardedSpoofRes = await resolvePagesRequest(
+    new Request('https://qubnexa.online/tools/?q=safe', {
+      headers: {
+        'X-Forwarded-Host': 'evil.example',
+        'X-Host': 'qubnexa-online.pages.dev',
+        Forwarded: 'host=evil.example;proto=https',
+      },
+    }),
+    fetchAsset,
+    next
+  )
+  assert.strictEqual(forwardedSpoofRes.status, 301)
+  assert.strictEqual(forwardedSpoofRes.headers.get('location'), 'https://qubnexa.online/tools?q=safe')
+
+  for (const mismatchedHost of ['evil.example', 'qubnexa-online.pages.dev', 'qubnexa.online@evil.example']) {
+    const spoofHostRes = await resolvePagesRequest(
+      new Request('https://qubnexa.online/tools', { headers: { Host: mismatchedHost } }),
+      fetchAsset,
+      next
+    )
+    assert.strictEqual(spoofHostRes.status, 403)
+    assert.strictEqual(spoofHostRes.headers.get('x-robots-tag'), 'noindex, nofollow')
+  }
+
+  for (const untrustedUrl of [
+    'https://evil.example/tools',
+    'https://smarttools-india-clean.pages.dev/',
+    'https://qubnexa.pages.dev/',
+    'https://qubnexa-online.pages.dev.evil.example/',
+    'https://a.b.qubnexa-online.pages.dev/',
+    'https://fakequbnexa-online.pages.dev/',
+  ]) {
+    const blockedRes = await resolvePagesRequest(new Request(untrustedUrl), fetchAsset, next)
+    assert.strictEqual(blockedRes.status, 403, `Expected 403 for untrusted host ${untrustedUrl}`)
+    assert.strictEqual(blockedRes.headers.get('x-robots-tag'), 'noindex, nofollow')
+  }
+})
+
+test('Contact API validates qubnexa-online.pages.dev preview origins cleanly and rejects legacy domains', async () => {
+  const previewOrigin = 'https://abc123.qubnexa-online.pages.dev'
+  assert.strictEqual(isAllowedContactOrigin(previewOrigin, new URL(`${previewOrigin}/api/contact`)), true)
+  assert.strictEqual(isAllowedContactOrigin('https://other.qubnexa-online.pages.dev', new URL(`${previewOrigin}/api/contact`)), false)
+  assert.strictEqual(isAllowedContactOrigin('http://abc123.qubnexa-online.pages.dev', new URL('http://abc123.qubnexa-online.pages.dev/api/contact')), false)
+  assert.strictEqual(isAllowedContactOrigin('https://a.b.qubnexa-online.pages.dev', new URL('https://a.b.qubnexa-online.pages.dev/api/contact')), false)
+  assert.strictEqual(isAllowedContactOrigin('https://abc123.qubnexa.pages.dev', new URL('https://abc123.qubnexa.pages.dev/api/contact')), false)
+  assert.strictEqual(isAllowedContactOrigin('https://smarttools-india-clean.pages.dev', new URL('https://smarttools-india-clean.pages.dev/api/contact')), false)
+
+  const res = await handleContactPost(
+    new Request(`${previewOrigin}/api/contact`, {
+      method: 'POST',
+      headers: { Origin: previewOrigin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Preview Tester',
+        email: 'tester@example.com',
+        subject: 'Preview environment test',
+        message: 'Testing preview hostname verification for QUBNEXA contact form.',
+        timestamp: Date.now() - 4000,
+        turnstileToken: 'preview-token',
+      }),
+    }),
+    { RESEND_API_KEY: 're_test_123', TURNSTILE_SECRET_KEY: 'ts_secret_123' },
+    async (input) => {
+      const target = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (target.includes('challenges.cloudflare.com')) {
+        return new Response(
+          JSON.stringify({ success: true, action: 'contact', hostname: 'abc123.qubnexa-online.pages.dev' }),
+          { status: 200 }
+        )
+      }
+      return new Response(JSON.stringify({ id: 'email_preview' }), { status: 200 })
+    }
+  )
+  assert.strictEqual(res.status, 200)
+})
+
+test('Production sitemap, robots.txt, index.html, and TTS CORS contain zero legacy pages.dev domains', () => {
+  const sitemap = fs.readFileSync(path.join(repoRoot, 'public/sitemap.xml'), 'utf8')
+  const robots = fs.readFileSync(path.join(repoRoot, 'public/robots.txt'), 'utf8')
+  const indexHtml = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf8')
+  const ttsServer = fs.readFileSync(path.join(repoRoot, 'server/tts_server.py'), 'utf8')
+
+  const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1])
+  assert.strictEqual(locs.length, 69)
+  for (const loc of locs) {
+    assert.ok(loc.startsWith('https://qubnexa.online/'), `Unexpected sitemap URL: ${loc}`)
+  }
+  assert.ok(robots.includes('Sitemap: https://qubnexa.online/sitemap.xml'))
+
+  for (const [name, content] of [
+    ['sitemap.xml', sitemap],
+    ['robots.txt', robots],
+    ['index.html', indexHtml],
+    ['server/tts_server.py', ttsServer],
+  ]) {
+    assert.strictEqual(content.includes('smarttools-india-clean.pages.dev'), false, `Legacy domain found in ${name}`)
+    assert.strictEqual(content.includes('qubnexa.pages.dev'), false, `Legacy domain found in ${name}`)
+  }
 })

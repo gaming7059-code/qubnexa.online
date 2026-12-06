@@ -37,10 +37,52 @@ const SHARED_SECURITY_HEADERS: ReadonlyArray<[string, string]> = [
   ['Content-Security-Policy-Report-Only', REPORT_ONLY_CSP],
 ];
 
-function applySecurityHeaders(response: Response): Response {
+const CANONICAL_ORIGIN = 'https://qubnexa.online';
+const CANONICAL_PAGES_DEV_HOST = 'qubnexa-online.pages.dev';
+const PREVIEW_PAGES_DEV_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.qubnexa-online\.pages\.dev$/;
+const PRODUCTION_HOSTS = new Set(['qubnexa.online', 'www.qubnexa.online']);
+const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** Returns true strictly for single-label preview subdomains under qubnexa-online.pages.dev. */
+export function isPreviewPagesDevHost(hostname: string): boolean {
+  return PREVIEW_PAGES_DEV_HOST_RE.test(hostname.toLowerCase());
+}
+
+function isAllowedRequestHost(hostname: string): boolean {
+  return (
+    PRODUCTION_HOSTS.has(hostname) ||
+    hostname === CANONICAL_PAGES_DEV_HOST ||
+    isPreviewPagesDevHost(hostname) ||
+    LOCAL_DEV_HOSTS.has(hostname)
+  );
+}
+
+function isMatchingHostHeader(hostHeader: string, url: URL): boolean {
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed || trimmed.includes('/') || trimmed.includes('@') || /\s/.test(trimmed)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(`${url.protocol}//${trimmed}`);
+    return (
+      parsed.username === '' &&
+      parsed.password === '' &&
+      parsed.pathname === '/' &&
+      parsed.host.toLowerCase() === url.host.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+function applySecurityHeaders(response: Response, forceNoindex = false): Response {
   const headers = new Headers(response.headers);
   for (const [name, value] of SHARED_SECURITY_HEADERS) {
     headers.set(name, value);
+  }
+  if (forceNoindex) {
+    headers.set('X-Robots-Tag', 'noindex, nofollow');
   }
   return new Response(response.body, {
     status: response.status,
@@ -49,8 +91,8 @@ function applySecurityHeaders(response: Response): Response {
   });
 }
 
-function createRedirect(location: string): Response {
-  return applySecurityHeaders(Response.redirect(location, 301));
+function createRedirect(location: string, forceNoindex = false): Response {
+  return applySecurityHeaders(Response.redirect(location, 301), forceNoindex);
 }
 
 const LEGACY_REDIRECTS: Record<string, string> = {
@@ -100,15 +142,45 @@ export async function resolvePagesRequest(
 ): Promise<Response> {
   const url = new URL(request.url);
   const { search, origin } = url;
+  const hostname = url.hostname.toLowerCase();
+
+  // Reject unconfigured hostnames and spoofed Host headers; never consult X-Forwarded-Host or Forwarded.
+  const hostHeader = request.headers.get('host');
+  if (
+    !isAllowedRequestHost(hostname) ||
+    (hostHeader !== null && !isMatchingHostHeader(hostHeader, url))
+  ) {
+    return applySecurityHeaders(
+      new Response('Forbidden', {
+        status: 403,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      }),
+      true
+    );
+  }
+
+  const isPreviewHost = isPreviewPagesDevHost(hostname);
   // Collapse consecutive slashes to prevent protocol-relative redirect tricks like //evil.com
   const pathname = url.pathname.replace(/\/+/g, '/');
+
+  // Redirect only the exact production Pages hostname to the canonical custom domain, preserving path + query.
+  if (
+    hostname === CANONICAL_PAGES_DEV_HOST &&
+    !pathname.startsWith('/api/') &&
+    (request.method === 'GET' || request.method === 'HEAD')
+  ) {
+    return createRedirect(`${CANONICAL_ORIGIN}${pathname}${search}`);
+  }
 
   if (pathname.startsWith('/api/')) {
     const apiRes = await next();
     if (apiRes.status === 404) {
       return serve404(request, origin, fetchAsset);
     }
-    return applySecurityHeaders(apiRes);
+    return applySecurityHeaders(apiRes, isPreviewHost);
   }
 
   if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -120,7 +192,7 @@ export async function resolvePagesRequest(
 
   const legacyTarget = LEGACY_REDIRECTS[normalizedWithoutSlash];
   if (legacyTarget) {
-    return createRedirect(`${origin}${legacyTarget}${search}`);
+    return createRedirect(`${origin}${legacyTarget}${search}`, isPreviewHost);
   }
 
   if (normalizedWithoutSlash === '/404' || pathname === '/404.html') {
@@ -139,16 +211,17 @@ export async function resolvePagesRequest(
                 'X-Robots-Tag': 'noindex, nofollow',
                 'Cache-Control': 'no-store',
               },
-            })
+            }),
+            true
           );
     }
-    return applySecurityHeaders(staticRes);
+    return applySecurityHeaders(staticRes, isPreviewHost);
   }
 
   // Non-root trailing-slash requests (e.g. /tools/ or /tools/fancy-font-generator/)
   if (pathname.length > 1 && pathname.endsWith('/')) {
     if (normalizedWithoutSlash === '/') {
-      return createRedirect(`${origin}/${search}`);
+      return createRedirect(`${origin}/${search}`, isPreviewHost);
     }
 
     // Verify destination actually exists without client conditional headers (If-None-Match/If-Modified-Since)
@@ -160,7 +233,7 @@ export async function resolvePagesRequest(
         new Request(probeUrl, { method: 'HEAD', redirect: 'manual' })
       );
       if (probeRes.status === 200 || probeRes.status === 304) {
-        return createRedirect(cleanTargetUrl.toString());
+        return createRedirect(cleanTargetUrl.toString(), isPreviewHost);
       }
     }
 
@@ -183,12 +256,12 @@ export async function resolvePagesRequest(
           })
         );
         if (indexRes.status === 200 || indexRes.status === 304) {
-          return applySecurityHeaders(indexRes);
+          return applySecurityHeaders(indexRes, isPreviewHost);
         }
         if (indexRes.status === 404) {
           return serve404(request, origin, fetchAsset);
         }
-        return applySecurityHeaders(indexRes);
+        return applySecurityHeaders(indexRes, isPreviewHost);
       }
     }
   }
@@ -197,7 +270,7 @@ export async function resolvePagesRequest(
     return serve404(request, origin, fetchAsset);
   }
 
-  return applySecurityHeaders(assetRes);
+  return applySecurityHeaders(assetRes, isPreviewHost);
 }
 
 export async function onRequest(context: {

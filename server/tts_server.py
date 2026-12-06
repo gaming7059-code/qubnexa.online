@@ -39,8 +39,7 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "http://127.0.0.1:4173",
         "https://qubnexa.online",
-        "https://qubnexa.pages.dev",
-        "https://smarttools-india-clean.pages.dev"
+        "https://www.qubnexa.online"
     ],
     allow_credentials=True,
     allow_methods=["*"],

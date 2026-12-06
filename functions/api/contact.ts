@@ -4,6 +4,8 @@
  * Official Destination: qubnexa.official@gmail.com
  */
 
+import { isPreviewPagesDevHost } from '../_middleware.ts';
+
 export interface ContactEnv {
   RESEND_API_KEY?: string;
   CONTACT_EMAIL_TO?: string;
@@ -50,7 +52,7 @@ function isPreviewPagesOrigin(origin: string, requestUrl: URL): boolean {
     const parsed = new URL(origin);
     return (
       parsed.protocol === 'https:' &&
-      parsed.hostname.endsWith('.qubnexa.pages.dev') &&
+      isPreviewPagesDevHost(parsed.hostname) &&
       parsed.origin === requestUrl.origin
     );
   } catch {
@@ -100,7 +102,7 @@ function parseExpectedHostnames(env: ContactEnv, requestUrl: URL): Set<string> {
   if (isLocalhostHost(requestUrl.hostname)) {
     return new Set(['localhost', '127.0.0.1']);
   }
-  if (requestUrl.hostname.endsWith('.qubnexa.pages.dev')) {
+  if (isPreviewPagesDevHost(requestUrl.hostname)) {
     return new Set([...PRODUCTION_HOSTNAMES, requestUrl.hostname.toLowerCase()]);
   }
   return PRODUCTION_HOSTNAMES;
